@@ -422,6 +422,26 @@ fn parse_netgear_attach_devices(xml: &str) -> Result<Vec<Value>> {
     if xml.len() > MAX_RESPONSE_BYTES {
         bail!("Netgear SOAP response exceeded the response limit");
     }
+    let mut envelope = Reader::from_str(xml);
+    envelope.config_mut().trim_text(true);
+    let mut field = String::new();
+    loop {
+        match envelope.read_event().context("invalid Netgear SOAP response")? {
+            Event::Start(element) => field = local_xml_name(element.name().as_ref()),
+            Event::Text(text) if field == "ResponseCode" => {
+                let code = text.xml_content(XmlVersion::Implicit1_0);
+                if code.as_ref() == "401" {
+                    bail!("Netgear SOAP authentication failed");
+                }
+                if code.as_ref() != "000" {
+                    bail!("Netgear SOAP returned response code {code}");
+                }
+            }
+            Event::End(_) => field.clear(),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
     let marker = xml
         .find("NewAttachDevice")
         .ok_or_else(|| anyhow!("Netgear SOAP returned no attached-device inventory"))?;
@@ -585,5 +605,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("inventory"));
+    }
+
+    #[test]
+    fn distinguishes_netgear_soap_authentication_failure() {
+        let xml = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><m:GetAttachDeviceResponse xmlns:m="urn:NETGEAR-ROUTER:service:DeviceInfo:1"/></s:Body><ResponseCode>401</ResponseCode></s:Envelope>"#;
+        let error = parse_netgear_attach_devices(xml).unwrap_err().to_string();
+        assert!(error.contains("authentication failed"));
     }
 }
