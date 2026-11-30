@@ -9,6 +9,7 @@
     Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Sadapp Host Agent is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="SadappAgentIcon" SourceFile="$(var.AgentIcon)" />
 
     <Feature Id="HostAgent" Title="Sadapp Host Agent" Level="1">
       <ComponentRef Id="HostAgentService" />
@@ -18,6 +19,7 @@
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="SadappProgramMenuFolder" Name="Sadapp" />
     </StandardDirectory>
+    <StandardDirectory Id="StartupFolder" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="SadappFolder" Name="Sadapp">
@@ -26,7 +28,10 @@
             <File Id="HostAgentTrayExecutable" Source="$(var.TrayExe)" KeyPath="yes">
               <Shortcut Id="HostAgentTrayShortcut" Directory="SadappProgramMenuFolder"
                 Name="Sadapp Agent Status" Description="Show telemetry and update status in the system tray."
-                WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+                WorkingDirectory="INSTALLFOLDER" Advertise="no" Icon="SadappAgentIcon" />
+              <Shortcut Id="HostAgentTrayStartup" Directory="StartupFolder"
+                Name="Sadapp Agent Status" Description="Start the Sadapp Agent Status tray companion."
+                WorkingDirectory="INSTALLFOLDER" Advertise="no" Icon="SadappAgentIcon" />
             </File>
           </Component>
           <Component Id="HostAgentService" Guid="e20b49ef-fb12-4c14-87b0-616651a8ca0f">

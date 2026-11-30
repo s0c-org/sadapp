@@ -46,6 +46,7 @@ function Invoke-WixBuild {
         -d "ProductVersion=$PackageVersion" `
         -d "AgentExe=$script:SignedAgentExe" `
         -d "TrayExe=$script:SignedTrayExe" `
+        -d "AgentIcon=$(Join-Path $PSScriptRoot '..\..\packaging\windows\sadapp-agent.ico')" `
         -o $Destination `
         (Join-Path $PSScriptRoot '..\..\packaging\windows\host-agent.wxs')
     if ($LASTEXITCODE -ne 0) {

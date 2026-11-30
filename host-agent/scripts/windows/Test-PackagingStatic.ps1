@@ -80,9 +80,15 @@ $shortcut = $wix.SelectSingleNode('//w:File[@Id="HostAgentExecutable"]/w:Shortcu
 Assert-Static ($null -ne $shortcut -and $shortcut.GetAttribute('Arguments') -eq '--setup' -and
     $shortcut.GetAttribute('Directory') -eq 'SadappProgramMenuFolder') `
     'The MSI must expose native guided setup in the Start menu without enrollment arguments.'
-$tray = $wix.SelectSingleNode('//w:File[@Id="HostAgentTrayExecutable"]/w:Shortcut', $namespace)
+$trayShortcuts = $wix.SelectNodes('//w:File[@Id="HostAgentTrayExecutable"]/w:Shortcut', $namespace)
+$tray = $trayShortcuts | Where-Object { $_.GetAttribute('Directory') -eq 'SadappProgramMenuFolder' } | Select-Object -First 1
+$trayStartup = $trayShortcuts | Where-Object { $_.GetAttribute('Directory') -eq 'StartupFolder' } | Select-Object -First 1
 Assert-Static ($null -ne $tray -and $tray.GetAttribute('Directory') -eq 'SadappProgramMenuFolder' -and
-    -not $tray.HasAttribute('Arguments')) 'The MSI must expose the separate tray companion in the Start menu.'
+    -not $tray.HasAttribute('Arguments') -and $tray.GetAttribute('Icon') -eq 'SadappAgentIcon')
+    'The MSI must expose the separate tray companion with a Start-menu icon.'
+Assert-Static ($null -ne $trayStartup -and -not $trayStartup.HasAttribute('Arguments') -and
+    $trayStartup.GetAttribute('Icon') -eq 'SadappAgentIcon')
+    'The MSI must start the tray companion at user sign-in alongside the auto-start agent service.'
 Assert-Static ($serviceConfig.GetAttribute('OnInstall') -eq 'yes' -and
     $serviceConfig.GetAttribute('OnReinstall') -eq 'yes') `
     'MSI must apply the service configuration on installation and repair.'
@@ -109,6 +115,7 @@ $smokeScript = Get-Content -LiteralPath (Join-Path $scriptsDirectory 'Test-Insta
 $workflow = Get-Content -LiteralPath $workflowPath -Raw
 $readme = Get-Content -LiteralPath $readmePath -Raw
 Assert-Static ($buildScript.Contains('-ext WixToolset.Util.wixext') -and
+    $buildScript.Contains('AgentIcon=') -and
     $workflow.Contains('extension add -g WixToolset.Util.wixext/5.0.2')) `
     'The build and native acceptance must use the pinned WiX Util extension.'
 
