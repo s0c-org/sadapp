@@ -98,6 +98,12 @@ payloads. Credentials are supplied only as ephemeral owner-scoped vault values
 for the leased task. HTTP Digest with `qop=auth`/MD5 is supported, responses are
 bounded to 128 KiB, and only allowlisted response fields are returned.
 
+Netgear SOAP uses a bounded read-only `SOAPLogin` exchange and keeps the
+returned session cookie for `GetAttachDevice`. Appliances that do not expose
+the session-login action retain the legacy HTTP Basic-auth path. Both nested
+attached-device XML and the legacy `@`/`;` delimited inventory format are
+accepted; other actions and response formats remain unsupported.
+
 REST discovery does not guess API paths or send credentials. `COLLECT_SNMP`
 still uses approved profiles and vaulted credentials for metric polling; the
 no-auth discovery probe only reads the standard sysObjectID OID.
