@@ -110,6 +110,17 @@ pub trait CommandExecutor: Send + Sync {
         })
     }
 
+    fn run_bounded_with_env<'a>(
+        &'a self,
+        program: &'a str,
+        args: &'a [String],
+        environment: &'a [(String, String)],
+        max_stdout_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CommandOutput>>> + Send + 'a>> {
+        let _ = environment;
+        self.run_bounded(program, args, max_stdout_bytes)
+    }
+
     fn run_with_stderr<'a>(
         &'a self,
         program: &'a str,
@@ -189,6 +200,45 @@ impl CommandExecutor for TokioCommandExecutor {
         Box::pin(async move {
             let mut child = Command::new(program)
                 .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("bounded command stdout unavailable"))?;
+            let mut captured = Vec::with_capacity(max_stdout_bytes.min(64 * 1024));
+            stdout
+                .take(max_stdout_bytes.saturating_add(1) as u64)
+                .read_to_end(&mut captured)
+                .await?;
+            if captured.len() > max_stdout_bytes {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Ok(None);
+            }
+            let status = child.wait().await?;
+            Ok(Some(CommandOutput {
+                success: status.success(),
+                stdout: captured,
+                stderr: Vec::new(),
+            }))
+        })
+    }
+
+    fn run_bounded_with_env<'a>(
+        &'a self,
+        program: &'a str,
+        args: &'a [String],
+        environment: &'a [(String, String)],
+        max_stdout_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CommandOutput>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut child = Command::new(program)
+                .args(args)
+                .envs(environment.iter().map(|(key, value)| (key, value)))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -321,9 +371,11 @@ pub async fn execute(context: &TaskContext, task: TaskLease) -> TaskResult {
             Err(error) => Err(TaskError::internal(error)),
         },
         TaskType::CollectProtocol => match context.config.read().await.policy() {
-            Ok(policy) => crate::protocols::collect(&task, &policy)
-                .await
-                .map_err(|error| TaskError::invalid(error.to_string())),
+            Ok(policy) => {
+                crate::protocols::collect(&task, &policy, context.command_executor.as_ref())
+                    .await
+                    .map_err(|error| TaskError::invalid(error.to_string()))
+            }
             Err(error) => Err(TaskError::internal(error)),
         },
         TaskType::RotateCredential => rotate_credential(context, &task),

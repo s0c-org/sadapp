@@ -64,6 +64,42 @@ SNMP profiles selected on a managed Server are used by the Local Network Collect
 
 Profiles marked **Experimental** can be selected manually, but are not considered for automatic matching. Their vendor-specific scalar mappings are available for testing; marking a profile experimental does not guarantee complete or verified device coverage. LNC poll plans use profile scalar OIDs only; vendor-specific profile table definitions and traps are not collected. If a selected profile has no numeric scalar OIDs supported by the LNC, it polls the `generic-host` scalar plan instead; the configured profile remains visible in the task metadata. The collector may separately aggregate standard Host-Resources CPU, memory, and fixed-disk metrics using its bounded built-in walks.
 
+## Bounded read-only management protocols
+
+The collector advertises only implemented capabilities. IPMI, SSH, WinRM and CoAP
+are configured from a linked resource's **Private protocol onboarding** form and
+must verify successfully before recurring collection starts.
+
+- **IPMI** uses the packaged `ipmitool` binary and supports only `sensor list`,
+  `sdr list`, and `chassis status` over LAN Plus. The password is supplied in
+  the child environment, never in a task or command argument.
+- **SSH** supports only three collector-owned command profiles: system
+  identity, load and filesystem usage. A caller cannot provide shell text.
+  Password authentication requires a pinned OpenSSH-format
+  `SHA256:<base64>` host-key fingerprint; a mismatch fails before
+  authentication. There is no interactive shell.
+- **WinRM** supports only fixed PowerShell profiles for an operating-system
+  summary or at most 32 fixed disks. HTTPS (5986) and HTTP (5985) use
+  allowlisted WS-Man shell operations and Basic authentication; a self-signed
+  certificate must be explicitly enabled. The UI does not accept PowerShell.
+- **CoAP** supports one confirmable UDP GET on an approved URI path. It does not
+  implement Observe, DTLS, writes, multicast, discovery or blockwise payloads;
+  a Block2 response fails explicitly instead of returning partial telemetry.
+
+Every request is limited to allowed private CIDRs, fixed port validation,
+short timeouts and bounded output. Credentials remain vault references in the
+task; the collector never stores them. A malformed or oversized response fails
+the task without accepting partial output.
+
+OPC UA and BACnet/IP are declared as **unsupported** in the protocol
+catalog. They are not offered in the configuration UI, do not appear in native
+collector capabilities, and produce an explicit unsupported error if an
+invalidly constructed task reaches a collector. These protocols need a reviewed
+signed extension with certificate policy, object allowlists, session budgets
+and bounded browse/property limits. The existing signed
+extension registry can publish and route manifests, but does not yet execute
+collector extensions.
+
 ## Task recovery
 
 ### Multi-collector site pools

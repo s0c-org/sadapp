@@ -13,7 +13,7 @@ ARG SECURITY_REFRESH
 RUN test -n "$SECURITY_REFRESH" \
 	&& apt-get update \
 	&& apt-get upgrade --yes \
-	&& apt-get install --no-install-recommends --yes ca-certificates curl iproute2 iputils-ping snmp \
+	&& apt-get install --no-install-recommends --yes ca-certificates curl iproute2 ipmitool iputils-ping snmp \
 	&& rm -rf /var/lib/apt/lists/*
 RUN useradd --system --home-dir /var/lib/sadapp-local-network-collector --create-home sadapp-local-network-collector
 COPY --from=builder /build/local-network-collector/target/release/sadapp-local-network-collector /usr/local/bin/sadapp-local-network-collector

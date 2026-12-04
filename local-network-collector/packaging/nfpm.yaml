@@ -16,11 +16,13 @@ overrides:
       - snmp
       - iputils-ping
       - iproute2
+      - ipmitool
   rpm:
     depends:
       - net-snmp-utils
       - iputils
       - iproute
+      - ipmitool
 scripts:
   postinstall: packaging/postinstall.sh
   preremove: packaging/preremove.sh

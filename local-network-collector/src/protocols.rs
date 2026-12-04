@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::io::Cursor;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -7,13 +8,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use quick_xml::{events::Event, Reader, XmlVersion};
 use reqwest::header::SET_COOKIE;
 use reqwest::redirect::Policy;
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
+use russh::{client, ChannelMsg, Disconnect};
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::{model::TaskLease, network_policy::NetworkPolicy};
+use crate::{model::TaskLease, network_policy::NetworkPolicy, tasks::CommandExecutor};
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,6 +25,10 @@ const MQTT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MQTT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MQTT_OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_MQTT_SECRET_BYTES: usize = 64 * 1024;
+const MAX_IPMI_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_SSH_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_WINRM_RECEIVES: usize = 4;
+const MAX_COAP_PACKET_BYTES: usize = 2048;
 const NETGEAR_SESSION_ID: &str = "A7D88AE69687E58D9A00";
 
 fn text<'a>(payload: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
@@ -45,6 +52,26 @@ fn secret<'a>(task: &'a TaskLease, id: &str) -> Result<&'a str> {
         .get(id)
         .map(String::as_str)
         .ok_or_else(|| anyhow!("protocol credential is unavailable"))
+}
+
+fn credential<'a>(task: &'a TaskLease, id: &str) -> Result<&'a str> {
+    let value = secret(task, id)?;
+    if value.is_empty() || value.len() > 64 * 1024 || value.chars().any(char::is_control) {
+        bail!("protocol credential is invalid");
+    }
+    Ok(value)
+}
+
+fn reject_custom_command(payload: &Map<String, Value>) -> Result<()> {
+    if payload.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "command" | "commands" | "script" | "arguments" | "args"
+        )
+    }) {
+        bail!("custom protocol commands are not permitted");
+    }
+    Ok(())
 }
 
 fn bounded_u16(payload: &Map<String, Value>, key: &str, default: u16) -> Result<u16> {
@@ -1049,7 +1076,651 @@ async fn collect_netgear_soap(
     )]))
 }
 
-pub async fn collect(task: &TaskLease, policy: &NetworkPolicy) -> Result<Map<String, Value>> {
+const IPMI_ACTIONS: &[(&str, &[&str])] = &[
+    ("sensors", &["sensor", "list"]),
+    ("sdr", &["sdr", "list"]),
+    ("chassis-status", &["chassis", "status"]),
+];
+const SSH_ACTIONS: &[(&str, &str)] = &[
+    ("system.identity", "LC_ALL=C uname -snrmp"),
+    ("system.load", "LC_ALL=C cat /proc/loadavg"),
+    (
+        "filesystem.usage",
+        "LC_ALL=C df -P -B1 -x tmpfs -x devtmpfs -x squashfs",
+    ),
+];
+const WINRM_ACTIONS: &[(&str, &str)] = &[
+    (
+        "windows.system",
+        "$o=Get-CimInstance Win32_OperatingSystem | Select-Object -Property CSName,Caption,Version,BuildNumber,LastBootUpTime,FreePhysicalMemory,TotalVisibleMemorySize; $o | ConvertTo-Json -Compress",
+    ),
+    (
+        "windows.disks",
+        "$o=Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Sort-Object DeviceID | Select-Object -First 32 -Property DeviceID,VolumeName,Size,FreeSpace; $o | ConvertTo-Json -Compress",
+    ),
+];
+
+fn coap_option_encoding(value: usize) -> Result<(u8, Vec<u8>)> {
+    if value < 13 {
+        Ok((value as u8, Vec::new()))
+    } else if value < 269 {
+        Ok((13, vec![u8::try_from(value - 13)?]))
+    } else if value < 65_805 {
+        let extended = u16::try_from(value - 269)?;
+        Ok((14, extended.to_be_bytes().to_vec()))
+    } else {
+        bail!("CoAP option is too large")
+    }
+}
+
+fn coap_request(path: &str) -> Result<(Vec<u8>, u16, [u8; 4])> {
+    if !path.starts_with('/')
+        || path.contains('?')
+        || path.contains('#')
+        || path.len() > 256
+        || path.split('/').skip(1).count() > 16
+    {
+        bail!("CoAP resource path is invalid");
+    }
+    let mut message_id = [0_u8; 2];
+    rand::fill(&mut message_id);
+    let mut token = [0_u8; 4];
+    rand::fill(&mut token);
+    let mut packet = vec![0x44, 0x01];
+    packet.extend_from_slice(&message_id);
+    packet.extend_from_slice(&token);
+    for (index, segment) in path.split('/').skip(1).enumerate() {
+        if segment.is_empty() || segment.len() > 64 || segment.contains(['\0', '+']) {
+            bail!("CoAP resource path segment is invalid");
+        }
+        let delta = if index == 0 { 11_usize } else { 0 };
+        let (delta_nibble, mut delta_bytes) = coap_option_encoding(delta)?;
+        let (length_nibble, mut length_bytes) = coap_option_encoding(segment.len())?;
+        packet.push((delta_nibble << 4) | length_nibble);
+        packet.append(&mut delta_bytes);
+        packet.append(&mut length_bytes);
+        packet.extend_from_slice(segment.as_bytes());
+    }
+    Ok((packet, u16::from_be_bytes(message_id), token))
+}
+
+fn coap_extended_option(nibble: u8, packet: &[u8], offset: &mut usize) -> Result<usize> {
+    match nibble {
+        0..=12 => Ok(usize::from(nibble)),
+        13 => {
+            let value = *packet
+                .get(*offset)
+                .ok_or_else(|| anyhow!("CoAP option is truncated"))?;
+            *offset += 1;
+            Ok(usize::from(value) + 13)
+        }
+        14 => {
+            let bytes = packet
+                .get(*offset..*offset + 2)
+                .ok_or_else(|| anyhow!("CoAP option is truncated"))?;
+            *offset += 2;
+            Ok(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])) + 269)
+        }
+        _ => bail!("CoAP option nibble is reserved"),
+    }
+}
+
+fn coap_response(packet: &[u8], expected_mid: u16, expected_token: &[u8; 4]) -> Result<Value> {
+    if packet.len() > MAX_COAP_PACKET_BYTES || packet.len() < 4 {
+        bail!("CoAP response is invalid");
+    }
+    if packet[0] >> 6 != 1 || packet[0] & 0x0f != 4 {
+        bail!("CoAP response token length is invalid");
+    }
+    if u16::from_be_bytes([packet[2], packet[3]]) != expected_mid
+        || packet.get(4..8) != Some(expected_token.as_slice())
+    {
+        bail!("CoAP response does not match the request");
+    }
+    let response_type = (packet[0] >> 4) & 0x03;
+    if response_type == 3 {
+        bail!("CoAP server reset the bounded read");
+    }
+    if response_type != 2 {
+        bail!("CoAP response must be an acknowledgement");
+    }
+    let code = packet[1];
+    if code >> 5 != 2 {
+        bail!(
+            "CoAP read returned class {} code {}",
+            code >> 5,
+            code & 0x1f
+        );
+    }
+    let mut offset = 8_usize;
+    let mut option = 0_usize;
+    let mut payload = Vec::new();
+    while offset < packet.len() {
+        if packet[offset] == 0xff {
+            offset += 1;
+            payload.extend_from_slice(&packet[offset..]);
+            break;
+        }
+        let header = packet[offset];
+        offset += 1;
+        let delta = coap_extended_option(header >> 4, packet, &mut offset)?;
+        let length = coap_extended_option(header & 0x0f, packet, &mut offset)?;
+        option += delta;
+        if offset + length > packet.len() {
+            bail!("CoAP response option is truncated");
+        }
+        if option == 23 {
+            bail!("CoAP blockwise responses are explicitly unsupported");
+        }
+        offset += length;
+    }
+    if payload.is_empty() {
+        bail!("CoAP read returned no payload");
+    }
+    Ok(serde_json::from_slice(&payload)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&payload).into_owned())))
+}
+
+async fn collect_coap(task: &TaskLease, policy: &NetworkPolicy) -> Result<Map<String, Value>> {
+    reject_custom_command(&task.payload)?;
+    let target = target(task, policy)?;
+    let port = bounded_u16(&task.payload, "port", 5683)?;
+    let path = text(&task.payload, "resourcePath")?;
+    let (packet, message_id, token) = coap_request(path)?;
+    let bind = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(bind).await?;
+    socket.connect((target, port)).await?;
+    socket
+        .send(&packet)
+        .await
+        .context("CoAP request send failed")?;
+    let mut response = vec![0_u8; MAX_COAP_PACKET_BYTES + 1];
+    let length = tokio::time::timeout(Duration::from_secs(8), socket.recv(&mut response))
+        .await
+        .context("CoAP response timed out")??;
+    if length > MAX_COAP_PACKET_BYTES {
+        bail!("CoAP response exceeds the packet limit");
+    }
+    Ok(Map::from_iter([
+        ("path".into(), Value::String(path.into())),
+        (
+            "value".into(),
+            coap_response(&response[..length], message_id, &token)?,
+        ),
+    ]))
+}
+
+fn exact_allowlist<'a>(action: &str, entries: &'a [(&str, &'a str)]) -> Result<&'a str> {
+    entries
+        .iter()
+        .find(|(candidate, _)| *candidate == action)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| anyhow!("protocol action is not allowlisted"))
+}
+
+fn ipmi_invocation(
+    target: IpAddr,
+    username: &str,
+    password: &str,
+    action: &str,
+) -> Result<(Vec<String>, Vec<(String, String)>)> {
+    let command = IPMI_ACTIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == action)
+        .map(|(_, args)| *args)
+        .ok_or_else(|| anyhow!("IPMI action is not allowlisted"))?;
+    let mut args = vec![
+        "-H".to_owned(),
+        target.to_string(),
+        "-U".to_owned(),
+        username.to_owned(),
+        "-I".to_owned(),
+        "lanplus".to_owned(),
+        "-L".to_owned(),
+        "USER".to_owned(),
+        "-E".to_owned(),
+    ];
+    args.extend(command.iter().map(|value| (*value).to_owned()));
+    Ok((
+        args,
+        vec![("IPMI_PASSWORD".to_owned(), password.to_owned())],
+    ))
+}
+
+async fn collect_ipmi(
+    task: &TaskLease,
+    policy: &NetworkPolicy,
+    executor: &dyn CommandExecutor,
+) -> Result<Map<String, Value>> {
+    reject_custom_command(&task.payload)?;
+    let target = target(task, policy)?;
+    let action = text(&task.payload, "action")?;
+    let username = text(&task.payload, "usernameSecretId").and_then(|key| credential(task, key))?;
+    let password = text(&task.payload, "passwordSecretId").and_then(|key| credential(task, key))?;
+    let (args, environment) = ipmi_invocation(target, username, password, action)?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(20),
+        executor.run_bounded_with_env(
+            "/usr/bin/ipmitool",
+            &args,
+            &environment,
+            MAX_IPMI_OUTPUT_BYTES,
+        ),
+    )
+    .await
+    .context("IPMI request timed out")??
+    .ok_or_else(|| anyhow!("IPMI response exceeds the response limit"))?;
+    if !output.success {
+        bail!("IPMI read request failed");
+    }
+    let stdout = String::from_utf8(output.stdout).context("IPMI response is not valid UTF-8")?;
+    Ok(Map::from_iter([
+        ("action".into(), Value::String(action.into())),
+        ("output".into(), Value::String(stdout.trim().to_owned())),
+    ]))
+}
+
+fn ssh_fingerprint(task: &TaskLease) -> Result<String> {
+    let value = text(&task.payload, "hostKeyFingerprint")?;
+    if !value.starts_with("SHA256:")
+        || value.len() > 100
+        || value
+            .strip_prefix("SHA256:")
+            .is_none_or(|encoded| encoded.is_empty())
+    {
+        bail!("SSH host key fingerprint must use SHA256:<base64>");
+    }
+    Ok(value.to_owned())
+}
+
+struct PinnedSshClient {
+    expected_fingerprint: String,
+}
+
+impl client::Handler for PinnedSshClient {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> std::result::Result<bool, Self::Error> {
+        Ok(server_public_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string()
+            == self.expected_fingerprint)
+    }
+}
+
+async fn collect_ssh(task: &TaskLease, policy: &NetworkPolicy) -> Result<Map<String, Value>> {
+    reject_custom_command(&task.payload)?;
+    let target = target(task, policy)?;
+    let port = bounded_u16(&task.payload, "port", 22)?;
+    let action = text(&task.payload, "action")?;
+    let command = exact_allowlist(action, SSH_ACTIONS)?;
+    let expected_fingerprint = ssh_fingerprint(task)?;
+    let username = text(&task.payload, "usernameSecretId").and_then(|key| credential(task, key))?;
+    let password = text(&task.payload, "passwordSecretId").and_then(|key| credential(task, key))?;
+    let config = Arc::new(client::Config {
+        inactivity_timeout: Some(Duration::from_secs(15)),
+        ..client::Config::default()
+    });
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(10),
+        client::connect(
+            config,
+            (target, port),
+            PinnedSshClient {
+                expected_fingerprint,
+            },
+        ),
+    )
+    .await
+    .context("SSH connect timed out")?
+    .map_err(|_| anyhow!("SSH host key verification or handshake failed"))?;
+    let authenticated = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.authenticate_password(username.to_owned(), password.to_owned()),
+    )
+    .await
+    .context("SSH authentication timed out")?
+    .context("SSH authentication failed")?;
+    if !authenticated.success() {
+        let _ = session
+            .disconnect(Disconnect::ByApplication, "authentication failed", "")
+            .await;
+        bail!("SSH authentication failed");
+    }
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut channel = session.channel_open_session().await?;
+        channel
+            .exec(true, command)
+            .await
+            .context("allowlisted SSH command failed")?;
+        let mut stdout = Vec::new();
+        let mut stderr_bytes = 0_usize;
+        let mut exit_status = None;
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Data { data } => {
+                    stdout.extend_from_slice(&data);
+                    if stdout.len() > MAX_SSH_OUTPUT_BYTES {
+                        bail!("SSH response exceeds the response limit");
+                    }
+                }
+                ChannelMsg::ExtendedData { data, .. } => {
+                    stderr_bytes = stderr_bytes.saturating_add(data.len());
+                    if stderr_bytes > 16 * 1024 {
+                        bail!("SSH error output exceeds the response limit");
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        if exit_status != Some(0) {
+            bail!("SSH read-only command failed");
+        }
+        Ok::<_, anyhow::Error>(stdout)
+    })
+    .await
+    .context("SSH read-only command timed out")?;
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    let stdout = outcome?;
+    Ok(Map::from_iter([
+        ("action".into(), Value::String(action.into())),
+        (
+            "output".into(),
+            Value::String(
+                String::from_utf8(stdout)
+                    .context("SSH response is not valid UTF-8")?
+                    .trim()
+                    .to_owned(),
+            ),
+        ),
+    ]))
+}
+
+fn winrm_envelope(endpoint: &str, action: &str, body: &str, shell_id: Option<&str>) -> String {
+    let selectors = shell_id.map_or_else(String::new, |value| {
+        format!(
+            "<w:SelectorSet><w:Selector Name=\"ShellId\">{}</w:Selector></w:SelectorSet>",
+            xml_escape(value)
+        )
+    });
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell">
+<s:Header><a:To>{endpoint}</a:To><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/windows/shell/cmd</w:ResourceURI><a:ReplyTo><a:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo><a:MessageID>uuid:{message_id}</a:MessageID><a:Action>{action}</a:Action><w:MaxEnvelopeSize>153600</w:MaxEnvelopeSize><w:Locale xml:lang="en-US"/><w:OperationTimeout>PT20S</w:OperationTimeout>{selectors}</s:Header><s:Body>{body}</s:Body></s:Envelope>"#,
+        endpoint = xml_escape(endpoint),
+        message_id = uuid::Uuid::new_v4(),
+    )
+}
+
+fn parse_winrm_text(xml: &str, target_name: &str) -> Result<String> {
+    if xml.len() > MAX_RESPONSE_BYTES {
+        bail!("WinRM response exceeds the response limit");
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut selected = false;
+    loop {
+        match reader.read_event().context("invalid WinRM response")? {
+            Event::Start(element) => {
+                selected = local_xml_name(element.name().as_ref()) == target_name;
+            }
+            Event::Text(text) if selected => {
+                return Ok(text.xml_content(XmlVersion::Implicit1_0).into_owned())
+            }
+            Event::End(_) => selected = false,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    bail!("WinRM response is missing {target_name}")
+}
+
+fn parse_winrm_receive(xml: &str) -> Result<(Vec<(String, String)>, bool, i32)> {
+    if xml.len() > MAX_RESPONSE_BYTES {
+        bail!("WinRM response exceeds the response limit");
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut stream_name: Option<String> = None;
+    let mut done = false;
+    let mut exit_code = -1_i32;
+    let mut streams = Vec::new();
+    loop {
+        match reader
+            .read_event()
+            .context("invalid WinRM receive response")?
+        {
+            Event::Start(element) => {
+                let name = local_xml_name(element.name().as_ref());
+                if name == "Stream" {
+                    stream_name = element
+                        .attributes()
+                        .filter_map(std::result::Result::ok)
+                        .find(|attribute| attribute.key.local_name().as_ref() == "Name")
+                        .map(|attribute| attribute.value.to_string());
+                } else if name == "CommandState" {
+                    for attribute in element.attributes().filter_map(std::result::Result::ok) {
+                        if attribute.key.local_name().as_ref() == "State" {
+                            done = attribute.value.ends_with("/Done");
+                        }
+                    }
+                } else if name == "ExitCode" {
+                    stream_name = Some(String::from("exit"));
+                }
+            }
+            Event::Text(text) => {
+                let value = text.xml_content(XmlVersion::Implicit1_0).into_owned();
+                if let Some(name) = stream_name.take() {
+                    if name == "exit" {
+                        exit_code = value.parse().unwrap_or(-1);
+                    } else {
+                        streams.push((name, value));
+                    }
+                }
+            }
+            Event::End(_) => stream_name = None,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((streams, done, exit_code))
+}
+
+async fn winrm_request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    username: &str,
+    password: &str,
+    envelope: String,
+) -> Result<String> {
+    let response = client
+        .post(endpoint)
+        .basic_auth(username, Some(password))
+        .header("content-type", "application/soap+xml;charset=UTF-8")
+        .body(envelope)
+        .send()
+        .await
+        .context("WinRM request failed")?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        bail!("WinRM authentication failed");
+    }
+    if !response.status().is_success() {
+        bail!("WinRM request returned {}", response.status());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .context("WinRM response read failed")?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        bail!("WinRM response exceeds the response limit");
+    }
+    String::from_utf8(bytes.to_vec()).context("WinRM response is not valid UTF-8")
+}
+
+async fn collect_winrm(task: &TaskLease, policy: &NetworkPolicy) -> Result<Map<String, Value>> {
+    reject_custom_command(&task.payload)?;
+    let target = target(task, policy)?;
+    let endpoint_url = text(&task.payload, "url")?
+        .parse::<reqwest::Url>()
+        .context("WinRM endpoint URL is invalid")?;
+    let tls = endpoint_url.scheme() == "https";
+    let port = bounded_u16(&task.payload, "port", if tls { 5986 } else { 5985 })?;
+    if tls
+        != task
+            .payload
+            .get("tls")
+            .and_then(Value::as_bool)
+            .unwrap_or(tls)
+    {
+        bail!("WinRM endpoint and TLS settings disagree");
+    }
+    let action = text(&task.payload, "action")?;
+    let script = exact_allowlist(action, WINRM_ACTIONS)?;
+    let username = text(&task.payload, "usernameSecretId").and_then(|key| credential(task, key))?;
+    let password = text(&task.payload, "passwordSecretId").and_then(|key| credential(task, key))?;
+    let scheme = if tls { "https" } else { "http" };
+    let endpoint = format!("{scheme}://{}:{port}/wsman", target);
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(20))
+        .danger_accept_invalid_certs(
+            tls && task.payload.get("allowSelfSigned").and_then(Value::as_bool) == Some(true),
+        )
+        .build()?;
+    let create = winrm_request(
+        &client,
+        &endpoint,
+        username,
+        password,
+        winrm_envelope(
+            &endpoint,
+            "http://schemas.xmlsoap.org/ws/2004/09/transfer/Create",
+            "<rsp:Shell><rsp:OutputStreams>stdout stderr</rsp:OutputStreams><rsp:InputStreams>stdin</rsp:InputStreams></rsp:Shell>",
+            None,
+        ),
+    )
+    .await?;
+    let shell_id = parse_winrm_text(&create, "ShellId")?;
+    if shell_id.len() > 256
+        || !shell_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ":-._".contains(ch))
+    {
+        bail!("WinRM returned an invalid shell identifier");
+    }
+    let encoded = STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let command_result = async {
+        let command = winrm_request(
+            &client,
+            &endpoint,
+            username,
+            password,
+            winrm_envelope(
+                &endpoint,
+                "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Command",
+                &format!(
+                    "<rsp:CommandLine><rsp:Command>powershell.exe</rsp:Command><rsp:Arguments>-NoProfile -NonInteractive -EncodedCommand {encoded}</rsp:Arguments></rsp:CommandLine>"
+                ),
+                Some(&shell_id),
+            ),
+        )
+        .await?;
+        let command_id = parse_winrm_text(&command, "CommandId")?;
+        if command_id.len() > 256
+            || !command_id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ":-._".contains(ch))
+        {
+            bail!("WinRM returned an invalid command identifier");
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        for _ in 0..MAX_WINRM_RECEIVES {
+            let received = winrm_request(
+                &client,
+                &endpoint,
+                username,
+                password,
+                winrm_envelope(
+                    &endpoint,
+                    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive",
+                    &format!(
+                        "<rsp:Receive><rsp:DesiredStream CommandId=\"{command_id}\">stdout stderr</rsp:DesiredStream></rsp:Receive>"
+                    ),
+                    Some(&shell_id),
+                ),
+            )
+            .await?;
+            let (streams, done, exit_code) = parse_winrm_receive(&received)?;
+            for (name, content) in streams {
+                let compact = content
+                    .chars()
+                    .filter(|ch| !ch.is_ascii_whitespace())
+                    .collect::<String>();
+                let decoded = STANDARD
+                    .decode(compact.as_bytes())
+                    .context("WinRM returned invalid base64 output")?;
+                if name == "stdout" {
+                    stdout.extend(decoded);
+                } else if name == "stderr" {
+                    stderr.extend(decoded);
+                }
+                if stdout.len() + stderr.len() > MAX_RESPONSE_BYTES {
+                    bail!("WinRM response exceeds the response limit");
+                }
+            }
+            if done {
+                if exit_code != 0 {
+                    bail!("WinRM read-only command failed");
+                }
+                let value = serde_json::from_slice::<Value>(&stdout)
+                    .context("WinRM output is not valid JSON")?;
+                return Ok(Map::from_iter([
+                    ("action".into(), Value::String(action.into())),
+                    ("value".into(), value),
+                ]));
+            }
+        }
+        bail!("WinRM command did not complete within the receive limit")
+    }
+    .await;
+    let _ = winrm_request(
+        &client,
+        &endpoint,
+        username,
+        password,
+        winrm_envelope(
+            &endpoint,
+            "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete",
+            "",
+            Some(&shell_id),
+        ),
+    )
+    .await;
+    command_result
+}
+
+pub async fn collect(
+    task: &TaskLease,
+    policy: &NetworkPolicy,
+    executor: &dyn CommandExecutor,
+) -> Result<Map<String, Value>> {
+    reject_custom_command(&task.payload)?;
     let protocol = text(&task.payload, "protocol")?.to_ascii_uppercase();
     match protocol.as_str() {
         "REDFISH" => collect_redfish(task, policy).await,
@@ -1059,6 +1730,16 @@ pub async fn collect(task: &TaskLease, policy: &NetworkPolicy) -> Result<Map<Str
         "BACULA" => collect_unifi_or_bacula(task, policy, false).await,
         "RESTCONF" => collect_restconf(task, policy).await,
         "NETGEAR_SOAP" => collect_netgear_soap(task, policy).await,
+        "IPMI" => collect_ipmi(task, policy, executor).await,
+        "SSH" => collect_ssh(task, policy).await,
+        "WINRM" => collect_winrm(task, policy).await,
+        "COAP" => collect_coap(task, policy).await,
+        "OPCUA" | "OPC_UA" => bail!(
+            "OPC UA is explicitly unsupported: a bounded signed-collector extension is required"
+        ),
+        "BACNET" => bail!(
+            "BACnet is explicitly unsupported: a bounded signed-collector extension is required"
+        ),
         _ => bail!("protocol is not supported"),
     }
 }
@@ -1068,17 +1749,21 @@ mod tests {
     use std::collections::HashMap;
 
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
     use super::{
-        collect_mqtt, collect_netgear_soap, mqtt_read_packet, mqtt_string, netgear_soap_envelope,
-        parse_netgear_attach_devices, xml_escape,
+        coap_response, collect, collect_coap, collect_mqtt, collect_netgear_soap, collect_winrm,
+        exact_allowlist, ipmi_invocation, mqtt_read_packet, mqtt_string, netgear_soap_envelope,
+        parse_netgear_attach_devices, parse_winrm_receive, reject_custom_command, ssh_fingerprint,
+        winrm_envelope, xml_escape, IPMI_ACTIONS, SSH_ACTIONS, WINRM_ACTIONS,
     };
     use crate::{
         model::{TaskLease, TaskType},
         network_policy::NetworkPolicy,
+        tasks::TokioCommandExecutor,
     };
 
     fn mqtt_task(payload: serde_json::Map<String, serde_json::Value>) -> TaskLease {
@@ -1088,6 +1773,198 @@ mod tests {
             lease_token: "lease".into(),
             payload,
             secrets: HashMap::new(),
+        }
+    }
+
+    async fn winrm_fixture(
+        axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<String>>>>,
+        body: String,
+    ) -> axum::response::Response {
+        requests.lock().unwrap().push(body.clone());
+        let response = if body.contains("/transfer/Create") {
+            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:Shell><rsp:ShellId>shell-123</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>"#
+        } else if body.contains("/windows/shell/Command") {
+            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:CommandResponse><rsp:CommandId>command-123</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>"#
+        } else if body.contains("/windows/shell/Receive") {
+            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:ReceiveResponse><rsp:Stream Name="stdout">eyJ1cHRpbWUiOjQyfQ==</rsp:Stream><rsp:CommandState State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done"><rsp:ExitCode>0</rsp:ExitCode></rsp:CommandState></rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        } else {
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body/></s:Envelope>"
+        };
+        axum::response::Response::builder()
+            .header("content-type", "application/soap+xml")
+            .body(axum::body::Body::from(response))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn runs_only_the_fixed_winrm_profile_and_closes_the_shell() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/wsman", axum::routing::post(winrm_fixture))
+            .with_state(requests.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut task = mqtt_task(
+            json!({
+                "protocol": "WINRM",
+                "target": "127.0.0.1",
+                "port": address.port(),
+                "url": format!("http://127.0.0.1:{}/", address.port()),
+                "action": "windows.system",
+                "usernameSecretId": "winrm.username",
+                "passwordSecretId": "winrm.password",
+                "tls": false
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        task.secrets
+            .insert("winrm.username".into(), "administrator".into());
+        task.secrets
+            .insert("winrm.password".into(), "secret".into());
+        let result = collect_winrm(&task, &NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap())
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(result["value"]["uptime"], 42);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[1].contains("-EncodedCommand"));
+        assert!(requests[1].contains("shell-123"));
+        assert!(requests[3].contains("/transfer/Delete"));
+        assert!(requests
+            .iter()
+            .all(|request| !request.contains("Invoke-WebRequest")));
+    }
+
+    #[tokio::test]
+    async fn performs_one_bounded_coap_get_without_observe_or_blockwise() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut request = [0_u8; 128];
+            let (length, peer) = socket.recv_from(&mut request).await.unwrap();
+            assert_eq!(request[1], 1);
+            assert_eq!(request[0] & 0x0f, 4);
+            let mut response = vec![0x64, 0x45, request[2], request[3]];
+            response.extend_from_slice(&request[4..8]);
+            response.push(0xff);
+            response.extend_from_slice(br#"{"value":21.5}"#);
+            socket.send_to(&response, peer).await.unwrap();
+            length
+        });
+        let task = mqtt_task(
+            json!({
+                "protocol": "COAP",
+                "target": "127.0.0.1",
+                "port": address.port(),
+                "resourcePath": "/sensors/temperature"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let result = collect_coap(&task, &NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result["value"]["value"], 21.5);
+
+        let blockwise = vec![0x64, 0x45, 0, 1, 1, 2, 3, 4, 0xd1, 10, 6, 0xff, 1];
+        let error = coap_response(&blockwise, 1, &[1, 2, 3, 4]).unwrap_err();
+        assert!(error.to_string().contains("blockwise"));
+    }
+
+    #[test]
+    fn readonly_allowlists_have_no_custom_protocol_command_surface() {
+        assert_eq!(
+            exact_allowlist("system.load", SSH_ACTIONS).unwrap(),
+            "LC_ALL=C cat /proc/loadavg"
+        );
+        assert!(exact_allowlist("user supplied", SSH_ACTIONS).is_err());
+        assert_eq!(
+            IPMI_ACTIONS
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            ["sensors", "sdr", "chassis-status",]
+        );
+        assert!(WINRM_ACTIONS
+            .iter()
+            .all(|(_, script)| !script.to_ascii_lowercase().contains("invoke-webrequest")));
+        let (args, environment) = ipmi_invocation(
+            "10.0.0.20".parse().unwrap(),
+            "operator",
+            "secret",
+            "chassis-status",
+        )
+        .unwrap();
+        assert_eq!(&args[args.len() - 2..], ["chassis", "status"]);
+        assert!(!args.iter().any(|value| value == "secret"));
+        assert_eq!(
+            environment,
+            [("IPMI_PASSWORD".to_owned(), "secret".to_owned())]
+        );
+        let mut payload = serde_json::Map::new();
+        payload.insert("command".into(), json!("rm -rf /"));
+        assert!(reject_custom_command(&payload)
+            .unwrap_err()
+            .to_string()
+            .contains("not permitted"));
+    }
+
+    #[test]
+    fn ssh_pins_sha256_host_keys_and_winrm_selects_the_created_shell() {
+        let task = mqtt_task(
+            json!({
+                "hostKeyFingerprint": "SHA256:01234567890123456789012345678901",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        assert!(ssh_fingerprint(&task).is_ok());
+        let envelope = winrm_envelope(
+            "http://127.0.0.1:5985/wsman",
+            "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive",
+            "<rsp:Receive/>",
+            Some("shell:123"),
+        );
+        assert!(envelope.contains("<w:Selector Name=\"ShellId\">shell:123</w:Selector>"));
+        let (streams, done, exit_code) = parse_winrm_receive(
+                r#"<rsp:ReceiveResponse xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><rsp:Stream Name="stdout">ewogICJ1cHRpbWUiOiA4Cn0=</rsp:Stream><rsp:CommandState State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done"><rsp:ExitCode>0</rsp:ExitCode></rsp:CommandState></rsp:ReceiveResponse>"#,
+            )
+            .unwrap();
+        assert_eq!(
+            streams,
+            [("stdout".into(), "ewogICJ1cHRpbWUiOiA4Cn0=".into())]
+        );
+        assert!(done);
+        assert_eq!(exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn unsupported_industrial_protocols_are_explicit_not_silent() {
+        for (protocol, expected) in [
+            ("OPCUA", "OPC UA is explicitly unsupported"),
+            ("BACNET", "BACnet is explicitly unsupported"),
+        ] {
+            let task = mqtt_task(
+                json!({"protocol": protocol, "target": "127.0.0.1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            let error = collect(
+                &task,
+                &NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap(),
+                &TokioCommandExecutor,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(expected));
         }
     }
 
