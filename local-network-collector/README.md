@@ -14,6 +14,7 @@ Copy `sadapp-local-network-collector.env.example` and set:
 - `MAX_CONCURRENT_TASKS`: local ceiling, 1-32 (default 4).
 - `MAX_DISCOVERY_PROBES`: maximum concurrent host probes per discovery task, 1-64 (default 64). On a shared gaming PC, start with `MAX_CONCURRENT_TASKS=1` and `MAX_DISCOVERY_PROBES=4`. Lower limits can make large discovery sweeps take longer; they do not change heartbeat or scheduled monitoring intervals, spool limits, or target selection.
 - `SPOOL_MAX_ITEMS` and `SPOOL_MAX_BYTES`: bounds applied independently to result and telemetry queues.
+- `PACKAGE_CHANNEL`: installed signed repository channel, `stable` or `canary`.
 - `HEALTH_PORT`: optional loopback-only `/health` listener.
 
 `RUST_LOG=info` enables normal operational logs. Credentials, enrollment tokens, bearer values, and lease tokens are never logged. The state directory is forced to mode `0700`; credentials and spool entries are atomically written with mode `0600`.
@@ -145,7 +146,35 @@ The collector starts with no allowed CIDRs and cannot perform network tasks unti
 
 `DISCOVER` uses bounded TCP probes against explicitly supplied ports. A task CIDR must be contained by collector policy and cannot exceed 4096 addresses. Candidate submissions use backend batches of at most 250.
 
-`RUN_CHECK` supports ICMP via the system `ping` executable, TCP, and HTTP/HTTPS. ICMP latency is the numeric round-trip time reported by `ping`, not the process runtime; if the output has no exact RTT value, reachability can still succeed while latency is unavailable. Credential rotation, self-upgrade, and arbitrary DNS check payloads are unsupported by the current protocol.
+`RUN_CHECK` supports ICMP via the system `ping` executable, TCP, and HTTP/HTTPS. ICMP latency is the numeric round-trip time reported by `ping`, not the process runtime; if the output has no exact RTT value, reachability can still succeed while latency is unavailable. Arbitrary DNS check payloads are unsupported.
+
+## Lifecycle tasks and package trust
+
+Credential rotation is a one-at-a-time, 15-minute bounded operation. The
+replacement secret is delivered only in the HMAC-authenticated task lease and is
+written to a `0600` pending file. The collector continues to sign with the old
+credential until the control plane acknowledges the task result; activation then
+is atomic with respect to the local credentials file. The control plane retains
+the old credential for a short grace period to cover the acknowledgement
+boundary. Neither credential nor lease token is written to task results or logs.
+
+An `UPGRADE` task never contains an artifact or URL and the collector never
+downloads or executes a remotely supplied binary. It only atomically records a
+bounded exact package version in the configured state directory. A packaged,
+root systemd timer invokes a fixed helper that verifies the existing SadApp APT
+or RPM repository URL, enabled repository-signature checks, and signing-key
+fingerprint. A task cannot switch channels: the requested channel must match
+`PACKAGE_CHANNEL`. The system package manager performs signature and metadata
+verification before installation. Upgrade state is reported in heartbeat
+lifecycle evidence, while a restarted collector proves the new version by its
+next heartbeat.
+
+Heartbeat evidence includes task and upload backpressure, oldest queued-item
+age, uptime, heartbeat failures, pending rotation, and the last package-updater
+state. The control plane combines that with site membership/capacity and
+completed peer-takeover counts. These are separate operational signals: a
+fresh heartbeat does not by itself prove collection success, and a package
+installation request is not evidence of a completed upgrade.
 
 TCP and HTTP check timings begin after hostname resolution and address-policy
 validation. TCP includes connection attempts up to the first success; HTTP

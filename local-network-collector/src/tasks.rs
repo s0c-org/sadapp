@@ -42,6 +42,7 @@ use sadapp_snmp_profile_engine::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::AsyncReadExt,
     net::{lookup_host, TcpStream},
@@ -285,6 +286,8 @@ pub struct TaskContext {
     pub telemetry_spool: Spool,
     pub command_executor: Arc<dyn CommandExecutor>,
     pub discovery_probe_limit: usize,
+    pub package_channel: String,
+    pub upgrade_supported: bool,
 }
 
 pub async fn execute(context: &TaskContext, task: TaskLease) -> TaskResult {
@@ -323,14 +326,8 @@ pub async fn execute(context: &TaskContext, task: TaskLease) -> TaskResult {
                 .map_err(|error| TaskError::invalid(error.to_string())),
             Err(error) => Err(TaskError::internal(error)),
         },
-        TaskType::RotateCredential => Err(TaskError::unsupported(
-            "UNSUPPORTED_TASK",
-            "credential rotation is not implemented by the current protocol",
-        )),
-        TaskType::Upgrade => Err(TaskError::unsupported(
-            "UNSUPPORTED_TASK",
-            "self-upgrade is not implemented by the current protocol",
-        )),
+        TaskType::RotateCredential => rotate_credential(context, &task),
+        TaskType::Upgrade => queue_upgrade(context, &task),
     };
     match outcome {
         Ok(result) => {
@@ -361,6 +358,106 @@ pub async fn execute(context: &TaskContext, task: TaskLease) -> TaskResult {
             }
         }
     }
+}
+
+fn rotate_credential(context: &TaskContext, task: &TaskLease) -> TaskOutcome {
+    let secret = task
+        .secrets
+        .get("collectorSecret")
+        .ok_or_else(|| TaskError::invalid("collector credential rotation secret is missing"))?;
+    if task.payload.get("collectorId").and_then(Value::as_str)
+        != Some(context.credentials.collector_id.as_str())
+        || !(32..=256).contains(&secret.len())
+        || !secret
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_~".contains(&byte))
+    {
+        return Err(TaskError::invalid(
+            "collector credential rotation is outside the accepted bounds",
+        ));
+    }
+    let fingerprint = Sha256::digest(secret.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if task
+        .payload
+        .get("credentialFingerprint")
+        .and_then(Value::as_str)
+        != Some(fingerprint.as_str())
+    {
+        return Err(TaskError::invalid(
+            "collector credential rotation fingerprint did not match",
+        ));
+    }
+    crate::credentials::stage_rotation(
+        &context.state_dir,
+        &task.id,
+        Credentials {
+            collector_id: context.credentials.collector_id.clone(),
+            collector_secret: secret.clone(),
+        },
+    )
+    .map_err(TaskError::internal)?;
+    Ok(json_object(json!({
+        "credentialRotation": {
+            "fingerprint": fingerprint,
+            "activatedAfterAcknowledgement": true
+        }
+    })))
+}
+
+fn queue_upgrade(context: &TaskContext, task: &TaskLease) -> TaskOutcome {
+    if !context.upgrade_supported {
+        return Err(TaskError::unsupported(
+            "UPGRADE_UNAVAILABLE",
+            "signed package updater is not installed for this collector runtime",
+        ));
+    }
+    let target_version = task
+        .payload
+        .get("targetVersion")
+        .and_then(Value::as_str)
+        .ok_or_else(|| TaskError::invalid("targetVersion is required"))?;
+    let channel = task
+        .payload
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or_else(|| TaskError::invalid("channel is required"))?;
+    if !(1..=80).contains(&target_version.len())
+        || !target_version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".+:-~".contains(&byte))
+    {
+        return Err(TaskError::invalid(
+            "targetVersion is outside the accepted bounds",
+        ));
+    }
+    if channel != context.package_channel {
+        return Err(TaskError::policy(
+            "requested package channel differs from the installed channel",
+        ));
+    }
+    let request = json!({
+        "schemaVersion": 1,
+        "taskId": task.id,
+        "targetVersion": target_version,
+        "channel": channel,
+        "requestedAt": chrono::Utc::now().to_rfc3339()
+    });
+    crate::credentials::atomic_write(
+        &context.state_dir.join("upgrade-request.json"),
+        &serde_json::to_vec(&request).map_err(TaskError::internal)?,
+    )
+    .map_err(TaskError::internal)?;
+    Ok(json_object(json!({
+        "upgrade": {
+            "state": "QUEUED",
+            "targetVersion": target_version,
+            "channel": channel,
+            "trust": "signed-package-repository"
+        }
+    })))
 }
 
 fn task_diagnostic_label(task_type: &TaskType, payload: &Map<String, Value>) -> &'static str {
@@ -3766,7 +3863,81 @@ mod tests {
             telemetry_spool: Spool::open(directory, "telemetry", 10, 100_000).unwrap(),
             command_executor: executor,
             discovery_probe_limit: crate::config::MAX_PROBE_CONCURRENCY,
+            package_channel: "stable".into(),
+            upgrade_supported: true,
         }
+    }
+
+    #[tokio::test]
+    async fn credential_rotation_stays_pending_until_result_acknowledgement() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = test_context(directory.path(), Arc::new(TokioCommandExecutor));
+        let secret = "A".repeat(43);
+        let fingerprint = Sha256::digest(secret.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let task = TaskLease {
+            id: "rotation-1".into(),
+            task_type: TaskType::RotateCredential,
+            lease_token: "lease-token".into(),
+            payload: json!({
+                "collectorId": "collector-1",
+                "credentialFingerprint": fingerprint
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            secrets: HashMap::from([("collectorSecret".into(), secret.clone())]),
+        };
+
+        let result = execute(&context, task).await;
+
+        assert!(matches!(result.status, TaskResultStatus::Succeeded));
+        assert!(crate::credentials::load(directory.path())
+            .unwrap()
+            .is_none());
+        assert!(crate::credentials::load_pending(directory.path())
+            .unwrap()
+            .is_some());
+        let activated = crate::credentials::activate_rotation(directory.path(), "rotation-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(activated.collector_secret, secret);
+    }
+
+    #[tokio::test]
+    async fn upgrade_only_queues_the_configured_signed_package_channel() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = test_context(directory.path(), Arc::new(TokioCommandExecutor));
+        let task = |channel: &str| TaskLease {
+            id: "upgrade-1".into(),
+            task_type: TaskType::Upgrade,
+            lease_token: "lease-token".into(),
+            payload: json!({"targetVersion": "0.1.19-1", "channel": channel})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            secrets: HashMap::new(),
+        };
+
+        let rejected = execute(&context, task("canary")).await;
+        assert!(matches!(rejected.status, TaskResultStatus::Failed));
+        assert_eq!(
+            rejected.error_code.as_deref(),
+            Some("TARGET_POLICY_REJECTED")
+        );
+
+        let accepted = execute(&context, task("stable")).await;
+        assert!(matches!(accepted.status, TaskResultStatus::Succeeded));
+        let request: Value = serde_json::from_slice(
+            &std::fs::read(directory.path().join("upgrade-request.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request["targetVersion"], "0.1.19-1");
+        assert_eq!(request["channel"], "stable");
+        assert!(request.get("url").is_none());
+        assert!(request.get("artifact").is_none());
     }
 
     #[tokio::test]

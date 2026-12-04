@@ -91,6 +91,11 @@ else
   printf '\nENROLLMENT_TOKEN=%s\n' "$enrollment_token" >> "$CONFIG_FILE"
 fi
 unset enrollment_token
+if grep -q '^PACKAGE_CHANNEL=' "$CONFIG_FILE"; then
+  sed -i "s|^PACKAGE_CHANNEL=.*|PACKAGE_CHANNEL=$channel|" "$CONFIG_FILE"
+else
+  printf '\nPACKAGE_CHANNEL=%s\n' "$channel" >> "$CONFIG_FILE"
+fi
 
 systemctl daemon-reload
 systemctl enable --now sadapp-local-network-collector.service

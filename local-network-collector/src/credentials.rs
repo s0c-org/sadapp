@@ -10,6 +10,13 @@ use anyhow::{Context, Result};
 use crate::model::Credentials;
 
 const CREDENTIAL_FILE: &str = "credentials.json";
+const PENDING_CREDENTIAL_FILE: &str = "pending-credentials.json";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingCredentials {
+    pub task_id: String,
+    pub credentials: Credentials,
+}
 
 pub fn ensure_state_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)
@@ -35,6 +42,41 @@ pub fn persist(state_dir: &Path, credentials: &Credentials) -> Result<()> {
         &state_dir.join(CREDENTIAL_FILE),
         &serde_json::to_vec(credentials)?,
     )
+}
+
+pub fn stage_rotation(state_dir: &Path, task_id: &str, credentials: Credentials) -> Result<()> {
+    ensure_state_dir(state_dir)?;
+    atomic_write(
+        &state_dir.join(PENDING_CREDENTIAL_FILE),
+        &serde_json::to_vec(&PendingCredentials {
+            task_id: task_id.to_owned(),
+            credentials,
+        })?,
+    )
+}
+
+pub fn load_pending(state_dir: &Path) -> Result<Option<PendingCredentials>> {
+    let path = state_dir.join(PENDING_CREDENTIAL_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .context("parse pending collector credentials")
+            .map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+pub fn activate_rotation(state_dir: &Path, task_id: &str) -> Result<Option<Credentials>> {
+    let Some(pending) = load_pending(state_dir)? else {
+        return Ok(None);
+    };
+    if pending.task_id != task_id {
+        return Ok(None);
+    }
+    persist(state_dir, &pending.credentials)?;
+    fs::remove_file(state_dir.join(PENDING_CREDENTIAL_FILE))
+        .with_context(|| format!("remove acknowledged pending credential rotation {task_id}"))?;
+    Ok(Some(pending.credentials))
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

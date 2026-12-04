@@ -1,0 +1,12 @@
+[Unit]
+Description=Process Local Network Collector signed upgrade requests
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=sadapp-local-network-collector-updater.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

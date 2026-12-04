@@ -63,6 +63,25 @@ pub struct HeartbeatHealth {
     pub status: &'static str,
     pub spool_bytes: u64,
     pub spool_items: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_spool_item_age_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<HeartbeatLifecycle>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatLifecycle {
+    pub started_at: String,
+    pub uptime_seconds: u64,
+    pub task_backpressure: bool,
+    pub upload_backpressure: bool,
+    pub consecutive_heartbeat_failures: u64,
+    pub package_channel: String,
+    pub upgrade_supported: bool,
+    pub pending_credential_rotation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]

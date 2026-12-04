@@ -80,6 +80,19 @@ impl Spool {
             })
     }
 
+    pub fn oldest_age_seconds(&self) -> Result<Option<u64>> {
+        let Some(path) = self.paths()?.into_iter().next() else {
+            return Ok(None);
+        };
+        let modified = fs::metadata(path)?.modified()?;
+        Ok(Some(
+            std::time::SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or_default()
+                .as_secs(),
+        ))
+    }
+
     fn enforce_bounds(&self) -> Result<()> {
         let paths = self.paths()?;
         let mut stats = paths

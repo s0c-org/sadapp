@@ -123,6 +123,16 @@ before upgrading, drain for maintenance, and resume afterward. A fresh heartbeat
 reporting the new version confirms the result; no upgrade commands are executed
 by the web UI.
 
+Staff can queue a bounded credential-rotation or exact-version package task.
+Rotation delivers no plaintext in the task row; the replacement remains pending
+for 15 minutes and activates after acknowledgement, with a short old-secret
+grace period. Staff cannot supply an upgrade URL or artifact. The collector
+queues the exact package version only when the requested channel matches its
+reported installation channel; a preinstalled privileged helper then asks the
+system package manager to install it from the configured signed repository.
+Repository URL, GPG-key fingerprint, and APT/RPM signature settings are checked
+before the package manager is invoked.
+
 An application version without a package revision cannot prove that the package
 is current. When the application matches but its package revision is unreported,
 the badge says **Application version matches**, with package-level verification
@@ -167,6 +177,11 @@ do not change connection status.
   Task details show lease expiry and future scheduling.
 - **Running / capacity** and **Buffered uploads** come from the last heartbeat.
   Buffered uploads are results awaiting delivery, not the pending task queue.
+- **Lifecycle resilience** combines fresh site-member count and available peer
+  capacity with collector-reported uptime, task/upload backpressure, oldest
+  spool-item age, pending rotation and package-updater state. Staff detail also
+  reports 24-hour peer takeovers. These fields are evidence, not an availability
+  SLA: heartbeat and capacity do not prove a check succeeded.
 
 Policy drafts survive live updates. Closing or switching with edits requires
 confirmation; Save and Discard are explicit. Saving changes the desired revision:

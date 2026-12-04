@@ -7,6 +7,7 @@ pub const MIN_HEARTBEAT_SECONDS: u64 = 5;
 pub const MAX_HEARTBEAT_SECONDS: u64 = 300;
 pub const MAX_CONCURRENT_TASKS: usize = 32;
 pub const MAX_PROBE_CONCURRENCY: usize = 64;
+pub const PACKAGE_CHANNELS: [&str; 2] = ["stable", "canary"];
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -21,6 +22,7 @@ pub struct Config {
     pub health_port: Option<u16>,
     pub spool_max_items: usize,
     pub spool_max_bytes: u64,
+    pub package_channel: String,
 }
 
 impl Config {
@@ -60,6 +62,10 @@ impl Config {
         let enrollment_token = lookup("ENROLLMENT_TOKEN").filter(|value| !value.is_empty());
         let collector_id = lookup("COLLECTOR_ID").filter(|value| !value.is_empty());
         let collector_secret = lookup("COLLECTOR_SECRET").filter(|value| !value.is_empty());
+        let package_channel = lookup("PACKAGE_CHANNEL").unwrap_or_else(|| "stable".into());
+        if !PACKAGE_CHANNELS.contains(&package_channel.as_str()) {
+            bail!("PACKAGE_CHANNEL must be stable or canary");
+        }
         if collector_id.is_some() != collector_secret.is_some() {
             bail!("COLLECTOR_ID and COLLECTOR_SECRET must be provided together");
         }
@@ -79,6 +85,7 @@ impl Config {
             health_port: optional_parse(&mut lookup, "HEALTH_PORT")?,
             spool_max_items: parse(&mut lookup, "SPOOL_MAX_ITEMS", 10_000_usize)?,
             spool_max_bytes: parse(&mut lookup, "SPOOL_MAX_BYTES", 64 * 1024 * 1024_u64)?,
+            package_channel,
         })
     }
 }

@@ -34,6 +34,18 @@ contents:
     dst: /usr/lib/systemd/system/sadapp-local-network-collector.service
     file_info:
       mode: 0644
+  - src: packaging/sadapp-local-network-collector-updater.sh
+    dst: /usr/libexec/sadapp-local-network-collector-updater
+    file_info:
+      mode: 0755
+  - src: packaging/sadapp-local-network-collector-updater.service
+    dst: /usr/lib/systemd/system/sadapp-local-network-collector-updater.service
+    file_info:
+      mode: 0644
+  - src: packaging/sadapp-local-network-collector-updater.timer
+    dst: /usr/lib/systemd/system/sadapp-local-network-collector-updater.timer
+    file_info:
+      mode: 0644
   - src: packaging/sadapp-local-network-collector.env
     dst: /etc/default/sadapp-local-network-collector
     type: config|noreplace

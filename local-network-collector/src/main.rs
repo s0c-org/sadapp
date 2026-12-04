@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -14,7 +14,10 @@ use sadapp_local_network_collector::{
     api::ApiClient,
     config::{Config, MAX_HEARTBEAT_SECONDS, MIN_HEARTBEAT_SECONDS},
     credentials,
-    model::{Credentials, HeartbeatHealth, HeartbeatRequest, TaskResult, PROTOCOL_VERSION},
+    model::{
+        Credentials, HeartbeatHealth, HeartbeatLifecycle, HeartbeatRequest, TaskResult,
+        PROTOCOL_VERSION,
+    },
     runtime_config,
     spool::Spool,
     tasks::{self, TaskContext, TokioCommandExecutor},
@@ -161,11 +164,14 @@ async fn main() -> Result<()> {
     let draining = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicUsize::new(0));
     let diagnostics = Arc::new(RwLock::new(RuntimeDiagnostics::default()));
+    let started_at = Utc::now();
+    let shared_credentials = Arc::new(RwLock::new(collector_credentials.clone()));
     let semaphore = Arc::new(Semaphore::new(max_concurrent));
 
     let uploader = tokio::spawn(upload_loop(
         api.clone(),
-        collector_credentials.clone(),
+        shared_credentials.clone(),
+        config.state_dir.clone(),
         result_spool.clone(),
         telemetry_spool.clone(),
         draining.clone(),
@@ -195,6 +201,11 @@ async fn main() -> Result<()> {
         telemetry_spool: telemetry_spool.clone(),
         command_executor: Arc::new(TokioCommandExecutor),
         discovery_probe_limit: config.discovery_probe_limit,
+        package_channel: config.package_channel.clone(),
+        upgrade_supported: std::path::Path::new(
+            "/usr/libexec/sadapp-local-network-collector-updater",
+        )
+        .is_file(),
     };
     const SATURATED_RECLAIM_DELAY: Duration = Duration::from_millis(500);
     let mut tasks = JoinSet::new();
@@ -211,6 +222,20 @@ async fn main() -> Result<()> {
         let applied_revision = collector_config.read().await.revision;
         let running_count = running.load(Ordering::SeqCst);
         let resource_usage = collect_resource_usage(&mut resource_system, &config.state_dir);
+        let oldest_spool_item_age_seconds = oldest_spool_age(&result_spool, &telemetry_spool)?;
+        let current_diagnostics = diagnostics.read().await.clone();
+        let task_backpressure = running_count >= max_concurrent;
+        let upload_backpressure = spool_stats.1 >= config.spool_max_bytes.saturating_mul(3) / 4
+            || oldest_spool_item_age_seconds.unwrap_or(0) > 60;
+        let heartbeat_status = if task_backpressure
+            || upload_backpressure
+            || current_diagnostics.consecutive_heartbeat_failures > 0
+        {
+            "degraded"
+        } else {
+            "healthy"
+        };
+        let heartbeat_credentials = shared_credentials.read().await.clone();
         let heartbeat = HeartbeatRequest {
             protocol_version: PROTOCOL_VERSION,
             collector_version: env!("CARGO_PKG_VERSION"),
@@ -225,14 +250,31 @@ async fn main() -> Result<()> {
                 max_concurrent.saturating_sub(running_count).min(32)
             },
             health: HeartbeatHealth {
-                status: "healthy",
+                status: heartbeat_status,
                 spool_bytes: spool_stats.1,
                 spool_items: spool_stats.0,
+                oldest_spool_item_age_seconds,
+                lifecycle: Some(HeartbeatLifecycle {
+                    started_at: started_at.to_rfc3339(),
+                    uptime_seconds: (Utc::now() - started_at).num_seconds().max(0) as u64,
+                    task_backpressure,
+                    upload_backpressure,
+                    consecutive_heartbeat_failures: current_diagnostics
+                        .consecutive_heartbeat_failures,
+                    package_channel: config.package_channel.clone(),
+                    upgrade_supported: std::path::Path::new(
+                        "/usr/libexec/sadapp-local-network-collector-updater",
+                    )
+                    .is_file(),
+                    pending_credential_rotation: credentials::load_pending(&config.state_dir)?
+                        .is_some(),
+                    upgrade: read_upgrade_status(&config.state_dir),
+                }),
             },
             resource_usage,
         };
 
-        let next_interval = match api.heartbeat(&collector_credentials, &heartbeat).await {
+        let next_interval = match api.heartbeat(&heartbeat_credentials, &heartbeat).await {
             Ok(response) => {
                 if response.protocol_version != PROTOCOL_VERSION {
                     bail!(
@@ -404,7 +446,8 @@ async fn apply_heartbeat_config(
 
 async fn upload_loop(
     api: ApiClient,
-    credentials: Credentials,
+    credentials: Arc<RwLock<Credentials>>,
+    state_dir: PathBuf,
     results: Spool,
     telemetry: Spool,
     draining: Arc<AtomicBool>,
@@ -413,32 +456,55 @@ async fn upload_loop(
     loop {
         let mut progressed = false;
         match results.oldest::<TaskResult>() {
-            Ok(Some((path, result))) => match api.submit_result(&credentials, &result).await {
-                Ok(()) => match results.remove(&path) {
+            Ok(Some((path, result))) => {
+                let current_credentials = credentials.read().await.clone();
+                match api.submit_result(&current_credentials, &result).await {
                     Ok(()) => {
-                        diagnostics.write().await.results_acknowledged += 1;
-                        info!(task_id = %result.task_id, "task result acknowledged by control plane");
-                        progressed = true;
+                        match credentials::activate_rotation(&state_dir, &result.task_id) {
+                            Ok(Some(activated)) => {
+                                *credentials.write().await = activated;
+                                info!(task_id = %result.task_id, "collector credential rotation activated after acknowledgement");
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                warn!(%error, task_id = %result.task_id, "failed to activate acknowledged credential rotation");
+                                continue;
+                            }
+                        }
+                        match results.remove(&path) {
+                            Ok(()) => {
+                                diagnostics.write().await.results_acknowledged += 1;
+                                info!(task_id = %result.task_id, "task result acknowledged by control plane");
+                                progressed = true;
+                            }
+                            Err(error) => {
+                                warn!(%error, "failed to remove acknowledged task result")
+                            }
+                        }
                     }
-                    Err(error) => warn!(%error, "failed to remove acknowledged task result"),
-                },
-                Err(error) => warn!(%error, "task result upload failed"),
-            },
+                    Err(error) => warn!(%error, "task result upload failed"),
+                }
+            }
             Ok(None) => {}
             Err(error) => warn!(%error, "task result spool read failed"),
         }
         match telemetry.oldest::<serde_json::Value>() {
-            Ok(Some((path, batch))) => match api.submit_telemetry(&credentials, &batch).await {
-                Ok(()) => match telemetry.remove(&path) {
-                    Ok(()) => {
-                        diagnostics.write().await.telemetry_batches_acknowledged += 1;
-                        info!("telemetry batch acknowledged by control plane");
-                        progressed = true;
-                    }
-                    Err(error) => warn!(%error, "failed to remove acknowledged telemetry batch"),
-                },
-                Err(error) => warn!(%error, "telemetry upload failed"),
-            },
+            Ok(Some((path, batch))) => {
+                let current_credentials = credentials.read().await.clone();
+                match api.submit_telemetry(&current_credentials, &batch).await {
+                    Ok(()) => match telemetry.remove(&path) {
+                        Ok(()) => {
+                            diagnostics.write().await.telemetry_batches_acknowledged += 1;
+                            info!("telemetry batch acknowledged by control plane");
+                            progressed = true;
+                        }
+                        Err(error) => {
+                            warn!(%error, "failed to remove acknowledged telemetry batch")
+                        }
+                    },
+                    Err(error) => warn!(%error, "telemetry upload failed"),
+                }
+            }
             Ok(None) => {}
             Err(error) => warn!(%error, "telemetry spool read failed"),
         }
@@ -460,6 +526,21 @@ fn combined_stats(results: &Spool, telemetry: &Spool) -> Result<(usize, u64)> {
         results.items + telemetry.items,
         results.bytes + telemetry.bytes,
     ))
+}
+
+fn oldest_spool_age(results: &Spool, telemetry: &Spool) -> Result<Option<u64>> {
+    Ok([
+        results.oldest_age_seconds()?,
+        telemetry.oldest_age_seconds()?,
+    ]
+    .into_iter()
+    .flatten()
+    .max())
+}
+
+fn read_upgrade_status(state_dir: &Path) -> Option<serde_json::Value> {
+    let value = std::fs::read(state_dir.join("upgrade-status.json")).ok()?;
+    serde_json::from_slice(&value).ok()
 }
 
 async fn health_server(port: u16, context: HealthContext) {
