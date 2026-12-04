@@ -40,11 +40,16 @@ const CAPABILITIES: &[&str] = &[
     "redfish",
     "modbus",
     "mqtt",
+    "mqtt5",
+    "mqtt_tls",
+    "mqtt_mtls",
     "unifi",
     "bacula",
     "restconf",
     "netgear_soap",
     "topology",
+    "lldp",
+    "cdp",
 ];
 
 #[derive(Clone, Default, serde::Serialize)]

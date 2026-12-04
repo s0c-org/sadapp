@@ -146,6 +146,93 @@ Retries use exponential backoff with jitter. The queue keeps at most 200 samples
 drops the oldest sample when full. Packaged installations create the state directory with mode
 0700; queue files use mode 0600. Override `API_QUEUE_PATH` for unprivileged manual runs.
 
+Linux custom checks
+-------------------
+
+The Linux agent includes a small manifest-driven custom-check runtime. Its default
+manifest is embedded in the signed/package-managed agent binary and enables three
+read-only probes: `sadapp-host-agent.service`, the `sadapp-host-agent` process, and
+the `/var/lib/sadapp-host-agent` state directory. These probes use the same isolated
+collector and heartbeat queue path as the built-in collectors. Their results appear
+in `custom_checks`; per-probe status and timing also appear in `agent_health.collectors`
+as `custom:<id>`. The heartbeat records the manifest trust mode and SHA-256 digest in
+`agent_health.custom_checks`.
+
+An administrator may replace the embedded probes with a local manifest:
+
+```text
+API_CUSTOM_CHECKS_MANIFEST=/etc/sadapp-host-agent/custom-checks.json
+API_CUSTOM_CHECKS_MANIFEST_SHA256=the_exact_lowercase_sha256_of_that_file
+```
+
+Both variables are required together. A custom manifest must be a regular file, not a
+symlink, and changing even one byte requires updating the pin. The agent does not
+download manifests, accept manifests from the control plane, or expose remote command
+execution. A bad pin, unknown field, missing capability, unsafe command, or invalid
+manifest fails startup explicitly.
+
+Manifest version 1 accepts at most 64 checks. Every check declares `interval_seconds`
+(10 through 86,400), a globally unique id, its runner, and explicit `capabilities`.
+The built-in runners and required capabilities are:
+
+* `service`: `read_services`; parameters contain one plain `.service` unit name.
+* `process`: `read_processes`; parameters contain a bounded process-name fragment.
+* `directory`: `read_filesystem`; parameters contain one absolute directory path.
+* `command`: `execute_process`; references one id in `command_allowlist`.
+
+An external command definition is an exact `(program, args)` tuple, not a command line.
+The native program must be an absolute, non-symlink, executable regular file owned by
+root when the agent runs as root, and it must not be group/world writable or an
+interpreted script. `program_sha256` pins the executable independently from the
+manifest. Shell executables are rejected, each child starts with a null stdin and an
+empty environment, and the agent never invokes `sh -c` or an equivalent shell.
+
+Commands can request a deadline from 1 through 60 seconds (default 10). The runtime
+creates a separate process group, kills and waits for that group on timeout or agent
+cancellation, drains at most 64 KiB from each output stream, and rejects truncated
+or invalid output. Checks run one at a time and a collector cycle stops after five
+minutes, deferring the remaining checks to a later cycle. A child is limited to 32
+fixed arguments of at most 4 KiB each.
+The `result` field normalizes exactly one of these JSON shapes:
+
+* `metric`: one metric or an array of `{ "name", "value", "unit?", "labels?" }`.
+* `check`: one or an array of `{ "name", "status", "message?" }`; statuses normalize
+  to `ok`, `warning`, `critical`, or `unknown`.
+* `log`: one or an array of `{ "severity", "source?", "message" }`.
+
+For example, a pinned native command definition can be:
+
+```json
+{
+  "version": 1,
+  "checks": [{
+    "id": "queue-depth",
+    "interval_seconds": 60,
+    "capabilities": ["execute_process"],
+    "runner": "command",
+    "command": "queue-depth-probe"
+  }],
+  "command_allowlist": [{
+    "id": "queue-depth-probe",
+    "program": "/opt/sadapp-probes/queue-depth",
+    "program_sha256": "<sha256-of-the-native-executable>",
+    "args": [],
+    "capabilities": ["execute_process"],
+    "timeout_seconds": 10,
+    "result": "metric"
+  }]
+}
+```
+
+Only the fixed values in the exact definition reach the child; probe results contain
+no raw stdout or stderr. Known agent credentials and values configured with
+`API_CUSTOM_CHECKS_REDACT_VALUES` are replaced with `[REDACTED]`, as are common
+`password`, `secret`, `token`, `api_key`, and `authorization` fields. Messages are
+bounded to 1 KiB and metric/check/log arrays are capped before serialization. A
+locally pinned executable remains code executed by the agent, so operators must review
+it as carefully as the agent itself; this feature is intentionally not a mechanism
+for accepting arbitrary scripts or commands from users or the backend.
+
 Optional invite env vars:
 
 API_INVITATION_LINK=https://sadapp.org/api/v1/agent?invite_token=YOUR_TOKEN

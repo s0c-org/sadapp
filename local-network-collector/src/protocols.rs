@@ -1,18 +1,27 @@
+use std::io::Cursor;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use quick_xml::{events::Event, Reader, XmlVersion};
 use reqwest::header::SET_COOKIE;
 use reqwest::redirect::Policy;
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 use crate::{model::TaskLease, network_policy::NetworkPolicy};
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MQTT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MQTT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MQTT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MQTT_OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_MQTT_SECRET_BYTES: usize = 64 * 1024;
 const NETGEAR_SESSION_ID: &str = "A7D88AE69687E58D9A00";
 
 fn text<'a>(payload: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
@@ -195,99 +204,382 @@ fn mqtt_remaining_length(mut value: usize) -> Vec<u8> {
     bytes
 }
 
-fn mqtt_string(value: &str) -> Vec<u8> {
+fn mqtt_string(value: &str) -> Result<Vec<u8>> {
     let bytes = value.as_bytes();
+    if bytes.len() > u16::MAX as usize || value.contains('\0') {
+        bail!("MQTT string is invalid");
+    }
     let mut encoded = Vec::with_capacity(2 + bytes.len());
-    encoded.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    encoded.extend_from_slice(&u16::try_from(bytes.len())?.to_be_bytes());
     encoded.extend_from_slice(bytes);
-    encoded
+    Ok(encoded)
 }
 
-async fn collect_mqtt(task: &TaskLease, policy: &NetworkPolicy) -> Result<Map<String, Value>> {
-    let target = target(task, policy)?;
-    let port = bounded_u16(&task.payload, "port", 1883)?;
-    let topic = text(&task.payload, "topic")?;
-    if topic.len() > 256 || topic.contains(['+', '#', '\0']) {
-        bail!("MQTT task requires one bounded topic, not a wildcard");
+fn mqtt_optional_string<'a>(payload: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>> {
+    match payload.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) if value.len() <= 256 => Ok(Some(value)),
+        _ => bail!("{key} is invalid"),
     }
-    let username_id = task.payload.get("usernameSecretId").and_then(Value::as_str);
-    let password_id = task.payload.get("passwordSecretId").and_then(Value::as_str);
-    let username = username_id.map(|key| secret(task, key)).transpose()?;
-    let password = password_id.map(|key| secret(task, key)).transpose()?;
+}
+
+fn mqtt_version(payload: &Map<String, Value>) -> Result<u8> {
+    match payload.get("mqttVersion") {
+        None => Ok(4),
+        Some(value) if value.as_u64() == Some(4) => Ok(4),
+        Some(value) if value.as_u64() == Some(5) => Ok(5),
+        _ => bail!("mqttVersion must be 4 for MQTT 3.1.1 or 5 for MQTT 5"),
+    }
+}
+
+fn mqtt_tls_enabled(payload: &Map<String, Value>) -> Result<bool> {
+    if payload.get("tls").is_some_and(|value| !value.is_boolean()) {
+        bail!("MQTT tls must be a boolean");
+    }
+    if payload
+        .get("transport")
+        .is_some_and(|value| !value.is_string())
+    {
+        bail!("MQTT transport must be a string");
+    }
+    match (
+        payload.get("tls").and_then(Value::as_bool),
+        payload.get("transport").and_then(Value::as_str),
+    ) {
+        (Some(true), Some("tcp")) | (Some(false), Some("tls")) => {
+            bail!("MQTT tls and transport settings disagree")
+        }
+        (_, Some(transport)) if transport != "tcp" && transport != "tls" => {
+            bail!("MQTT transport must be tcp or tls")
+        }
+        (Some(tls), _) => Ok(tls),
+        (_, Some("tls")) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+fn mqtt_secret<'a>(task: &'a TaskLease, id: &'a str) -> Result<&'a str> {
+    let value = secret(task, id)?;
+    if value.len() > MAX_MQTT_SECRET_BYTES {
+        bail!("MQTT secret exceeds the size limit");
+    }
+    Ok(value)
+}
+
+async fn mqtt_tls_stream(
+    task: &TaskLease,
+    target: IpAddr,
+    port: u16,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let server_name = match mqtt_optional_string(&task.payload, "serverName")? {
+        Some(server_name) => ServerName::try_from(server_name.to_owned())
+            .map_err(|_| anyhow!("MQTT serverName is invalid"))?,
+        None => ServerName::try_from(target.to_string())
+            .map_err(|_| anyhow!("MQTT target cannot be used as a TLS server name"))?,
+    };
+    let ca_id = mqtt_optional_string(&task.payload, "caCertificateSecretId")?;
+    let certificate_id = mqtt_optional_string(&task.payload, "clientCertificateSecretId")?;
+    let key_id = mqtt_optional_string(&task.payload, "clientPrivateKeySecretId")?;
+    if certificate_id.is_some() != key_id.is_some() {
+        bail!("MQTT mTLS client certificate and private key must be configured together");
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(ca_id) = ca_id {
+        let pem = mqtt_secret(task, ca_id)?;
+        let certificates = rustls_pemfile::certs(&mut Cursor::new(pem.as_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("MQTT CA certificate is invalid")?;
+        if certificates.is_empty() {
+            bail!("MQTT CA secret contains no certificates");
+        }
+        let (added, _) = roots.add_parsable_certificates(certificates);
+        if added == 0 {
+            bail!("MQTT CA secret contains no valid certificates");
+        }
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("MQTT TLS protocol versions are unavailable")?
+    .with_root_certificates(roots);
+    let config = if let (Some(certificate_id), Some(key_id)) = (certificate_id, key_id) {
+        let certificate_pem = mqtt_secret(task, certificate_id)?;
+        let key_pem = mqtt_secret(task, key_id)?;
+        let certificates = rustls_pemfile::certs(&mut Cursor::new(certificate_pem.as_bytes()))
+            .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
+            .context("MQTT client certificate is invalid")?;
+        if certificates.is_empty() {
+            bail!("MQTT client certificate secret contains no certificates");
+        }
+        let key = rustls_pemfile::private_key(&mut Cursor::new(key_pem.as_bytes()))
+            .context("MQTT client private key is invalid")?
+            .ok_or_else(|| anyhow!("MQTT client private key is missing"))?;
+        builder
+            .with_client_auth_cert(certificates, key)
+            .context("MQTT client certificate and key are incompatible")?
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut config = config;
+    config.alpn_protocols = vec![b"mqtt".to_vec()];
+    let tcp = tokio::time::timeout(MQTT_CONNECT_TIMEOUT, TcpStream::connect((target, port)))
+        .await
+        .context("MQTT TCP connect timed out")?
+        .context("MQTT TCP connect failed")?;
+    tokio::time::timeout(
+        MQTT_CONNECT_TIMEOUT,
+        TlsConnector::from(Arc::new(config)).connect(server_name, tcp),
+    )
+    .await
+    .context("MQTT TLS handshake timed out")?
+    .context("MQTT TLS handshake failed")
+}
+
+async fn mqtt_read_packet<S>(stream: &mut S, timeout_duration: Duration) -> Result<(u8, Vec<u8>)>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut first = [0_u8; 1];
+    tokio::time::timeout(timeout_duration, stream.read_exact(&mut first))
+        .await
+        .context("MQTT packet read timed out")??;
+    let mut multiplier = 1_usize;
+    let mut remaining = 0_usize;
+    for byte_index in 0..4 {
+        let mut digit = [0_u8; 1];
+        tokio::time::timeout(timeout_duration, stream.read_exact(&mut digit))
+            .await
+            .context("MQTT remaining-length read timed out")??;
+        remaining = remaining.saturating_add(
+            usize::from(digit[0] & 0x7f)
+                .checked_mul(multiplier)
+                .ok_or_else(|| anyhow!("MQTT remaining length is invalid"))?,
+        );
+        if digit[0] & 0x80 == 0 {
+            if byte_index == 3 && digit[0] > 1 {
+                bail!("MQTT remaining length is invalid");
+            }
+            if remaining > MAX_RESPONSE_BYTES {
+                bail!("MQTT packet exceeds the response limit");
+            }
+            let mut body = vec![0; remaining];
+            tokio::time::timeout(timeout_duration, stream.read_exact(&mut body))
+                .await
+                .context("MQTT packet body read timed out")??;
+            return Ok((first[0], body));
+        }
+        multiplier = multiplier
+            .checked_mul(128)
+            .ok_or_else(|| anyhow!("MQTT remaining length is invalid"))?;
+    }
+    bail!("MQTT remaining length is invalid")
+}
+
+fn mqtt_take_u16(body: &[u8], offset: &mut usize) -> Result<usize> {
+    let bytes = body
+        .get(*offset..*offset + 2)
+        .ok_or_else(|| anyhow!("MQTT packet is truncated"))?;
+    *offset += 2;
+    Ok(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+}
+
+fn mqtt_properties_end(body: &[u8], offset: &mut usize) -> Result<usize> {
+    let (length, consumed) = mqtt_decode_varint(body, *offset)?;
+    *offset += consumed;
+    let end = (*offset)
+        .checked_add(length)
+        .ok_or_else(|| anyhow!("MQTT properties length is invalid"))?;
+    if end > body.len() {
+        bail!("MQTT properties are truncated");
+    }
+    *offset = end;
+    Ok(end)
+}
+
+fn mqtt_decode_varint(body: &[u8], mut offset: usize) -> Result<(usize, usize)> {
+    let mut multiplier = 1_usize;
+    let mut value = 0_usize;
+    for index in 0..4 {
+        let digit = *body
+            .get(offset)
+            .ok_or_else(|| anyhow!("MQTT variable integer is truncated"))?;
+        offset += 1;
+        value = value
+            .checked_add(usize::from(digit & 0x7f).saturating_mul(multiplier))
+            .ok_or_else(|| anyhow!("MQTT variable integer is invalid"))?;
+        if digit & 0x80 == 0 {
+            if index == 3 && digit > 1 {
+                bail!("MQTT variable integer is invalid");
+            }
+            return Ok((value, index + 1));
+        }
+        multiplier *= 128;
+    }
+    bail!("MQTT variable integer is invalid")
+}
+
+fn mqtt_connect_packet(
+    version: u8,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<Vec<u8>> {
     let client_id = format!(
         "sadapp-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..16]
     );
-    let mut variable = mqtt_string("MQTT");
+    let mut variable = mqtt_string("MQTT")?;
     let flags = 0x02
         | if username.is_some() { 0x80 } else { 0 }
         | if password.is_some() { 0x40 } else { 0 };
-    variable.extend_from_slice(&[4, flags, 0, 30]);
-    variable.extend_from_slice(&mqtt_string(&client_id));
+    variable.extend_from_slice(&[version, flags, 0, 30]);
+    if version == 5 {
+        variable.push(0);
+    }
+    variable.extend_from_slice(&mqtt_string(&client_id)?);
     if let Some(username) = username {
-        variable.extend_from_slice(&mqtt_string(username));
+        variable.extend_from_slice(&mqtt_string(username)?);
     }
     if let Some(password) = password {
-        variable.extend_from_slice(&mqtt_string(password));
+        variable.extend_from_slice(&mqtt_string(password)?);
     }
     let mut packet = vec![0x10];
     packet.extend(mqtt_remaining_length(variable.len()));
     packet.extend(variable);
-    let mut stream =
-        tokio::time::timeout(REQUEST_TIMEOUT, TcpStream::connect((target, port))).await??;
-    stream.write_all(&packet).await?;
-    let mut connack = [0_u8; 4];
-    tokio::time::timeout(REQUEST_TIMEOUT, stream.read_exact(&mut connack)).await??;
-    if connack[0] != 0x20 || connack[3] != 0 {
-        bail!("MQTT connection was not accepted");
-    }
+    Ok(packet)
+}
+
+fn mqtt_subscribe_packet(version: u8, topic: &str) -> Result<Vec<u8>> {
     let mut subscribe = vec![0, 1];
-    subscribe.extend(mqtt_string(topic));
+    if version == 5 {
+        subscribe.push(0);
+    }
+    subscribe.extend(mqtt_string(topic)?);
     subscribe.push(0);
     let mut packet = vec![0x82];
     packet.extend(mqtt_remaining_length(subscribe.len()));
     packet.extend(subscribe);
-    stream.write_all(&packet).await?;
-    let mut suback = [0_u8; 5];
-    tokio::time::timeout(REQUEST_TIMEOUT, stream.read_exact(&mut suback)).await??;
-    if suback[0] != 0x90 {
+    Ok(packet)
+}
+
+async fn mqtt_collect_from<S>(
+    stream: &mut S,
+    version: u8,
+    topic: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<Map<String, Value>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(
+        MQTT_CONNECT_TIMEOUT,
+        stream.write_all(&mqtt_connect_packet(version, username, password)?),
+    )
+    .await
+    .context("MQTT CONNECT write timed out")??;
+    let (header, connack) = mqtt_read_packet(stream, MQTT_CONNECT_TIMEOUT).await?;
+    if header != 0x20 || connack.len() < 2 || connack[1] != 0 {
+        bail!("MQTT connection was not accepted");
+    }
+    if version == 5 {
+        let mut offset = 2;
+        mqtt_properties_end(&connack, &mut offset)?;
+        if offset != connack.len() {
+            bail!("MQTT CONNACK properties are invalid");
+        }
+    } else if connack.len() != 2 {
+        bail!("MQTT 3.1.1 CONNACK is invalid");
+    }
+    tokio::time::timeout(
+        MQTT_SUBSCRIBE_TIMEOUT,
+        stream.write_all(&mqtt_subscribe_packet(version, topic)?),
+    )
+    .await
+    .context("MQTT SUBSCRIBE write timed out")??;
+    let (header, suback) = mqtt_read_packet(stream, MQTT_SUBSCRIBE_TIMEOUT).await?;
+    if header >> 4 != 9 || suback.len() < 3 || suback[0..2] != [0, 1] {
         bail!("MQTT subscribe was not acknowledged");
     }
-    let mut header = [0_u8; 1];
-    tokio::time::timeout(REQUEST_TIMEOUT, stream.read_exact(&mut header)).await??;
-    if header[0] >> 4 != 3 {
+    let reason_offset = if version == 5 {
+        let mut offset = 2;
+        mqtt_properties_end(&suback, &mut offset)?;
+        offset
+    } else {
+        2
+    };
+    if suback.get(reason_offset) != Some(&0) {
+        bail!("MQTT subscription did not grant QoS 0");
+    }
+    let (header, publish) = mqtt_read_packet(stream, MQTT_READ_TIMEOUT).await?;
+    if header >> 4 != 3 || header & 0x06 != 0 {
         bail!("MQTT subscription did not return a publish packet");
     }
-    let mut multiplier = 1;
-    let mut remaining = 0;
-    loop {
-        let mut digit = [0_u8; 1];
-        tokio::time::timeout(REQUEST_TIMEOUT, stream.read_exact(&mut digit)).await??;
-        remaining += usize::from(digit[0] & 127) * multiplier;
-        if digit[0] & 128 == 0 {
-            break;
-        }
-        multiplier *= 128;
-        if remaining > MAX_RESPONSE_BYTES {
-            bail!("MQTT payload is too large");
-        }
-    }
-    let mut publish = vec![0_u8; remaining];
-    tokio::time::timeout(REQUEST_TIMEOUT, stream.read_exact(&mut publish)).await??;
-    if publish.len() < 2 {
-        bail!("MQTT publish packet is truncated");
-    }
-    let topic_len = usize::from(u16::from_be_bytes([publish[0], publish[1]]));
-    if topic_len + 2 > publish.len() {
+    let mut offset = 0;
+    let topic_len = mqtt_take_u16(&publish, &mut offset)?;
+    if offset + topic_len > publish.len() {
         bail!("MQTT topic length is invalid");
     }
-    let payload = &publish[topic_len + 2..];
+    let publish_topic = std::str::from_utf8(&publish[offset..offset + topic_len])
+        .context("MQTT publish topic is not valid UTF-8")?;
+    if publish_topic != topic {
+        bail!("MQTT broker returned a different topic");
+    }
+    offset += topic_len;
+    if version == 5 {
+        mqtt_properties_end(&publish, &mut offset)?;
+    }
+    let payload = &publish[offset..];
+    if payload.is_empty() {
+        bail!("MQTT publish payload is empty");
+    }
     let value = serde_json::from_slice::<Value>(payload)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(payload).into_owned()));
     Ok(Map::from_iter([
         ("topic".into(), Value::String(topic.into())),
         ("value".into(), value),
     ]))
+}
+
+async fn collect_mqtt(task: &TaskLease, policy: &NetworkPolicy) -> Result<Map<String, Value>> {
+    let target = target(task, policy)?;
+    let port = bounded_u16(&task.payload, "port", 1883)?;
+    if port == 0 {
+        bail!("MQTT port is invalid");
+    }
+    let topic = text(&task.payload, "topic")?;
+    if !(1..=256).contains(&topic.len()) || topic.contains(['+', '#', '\0']) {
+        bail!("MQTT task requires one bounded exact topic, not a wildcard");
+    }
+    if task.payload.get("qos").and_then(Value::as_u64) != Some(0)
+        && task.payload.get("qos").is_some()
+    {
+        bail!("MQTT QoS must be 0");
+    }
+    let version = mqtt_version(&task.payload)?;
+    let tls = mqtt_tls_enabled(&task.payload)?;
+    let username_id = mqtt_optional_string(&task.payload, "usernameSecretId")?;
+    let password_id = mqtt_optional_string(&task.payload, "passwordSecretId")?;
+    let username = username_id.map(|key| mqtt_secret(task, key)).transpose()?;
+    let password = password_id.map(|key| mqtt_secret(task, key)).transpose()?;
+    let operation = async {
+        if tls {
+            let mut stream = mqtt_tls_stream(task, target, port).await?;
+            mqtt_collect_from(&mut stream, version, topic, username, password).await
+        } else {
+            let mut stream =
+                tokio::time::timeout(MQTT_CONNECT_TIMEOUT, TcpStream::connect((target, port)))
+                    .await
+                    .context("MQTT TCP connect timed out")?
+                    .context("MQTT TCP connect failed")?;
+            mqtt_collect_from(&mut stream, version, topic, username, password).await
+        }
+    };
+    tokio::time::timeout(MQTT_OPERATION_TIMEOUT, operation)
+        .await
+        .context("MQTT operation timed out")?
 }
 
 async fn collect_unifi_or_bacula(
@@ -778,14 +1070,328 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
 
     use super::{
-        collect_netgear_soap, netgear_soap_envelope, parse_netgear_attach_devices, xml_escape,
+        collect_mqtt, collect_netgear_soap, mqtt_read_packet, mqtt_string, netgear_soap_envelope,
+        parse_netgear_attach_devices, xml_escape,
     };
     use crate::{
         model::{TaskLease, TaskType},
         network_policy::NetworkPolicy,
     };
+
+    fn mqtt_task(payload: serde_json::Map<String, serde_json::Value>) -> TaskLease {
+        TaskLease {
+            id: "task-mqtt".into(),
+            task_type: TaskType::CollectProtocol,
+            lease_token: "lease".into(),
+            payload,
+            secrets: HashMap::new(),
+        }
+    }
+
+    async fn mqtt_fixture() -> (TcpListener, std::net::SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    #[tokio::test]
+    async fn reads_mqtt5_over_verified_tls() {
+        use rcgen::{generate_simple_self_signed, CertifiedKey};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let certificate_pem = cert.pem();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = acceptor.accept(socket).await.unwrap();
+            let (header, connect) = mqtt_read_packet(&mut socket, super::REQUEST_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(header, 0x10);
+            assert_eq!(&connect[0..7], b"\0\x04MQTT\x05");
+            socket.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+            let (header, _) = mqtt_read_packet(&mut socket, super::REQUEST_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(header, 0x82);
+            socket.write_all(&[0x90, 4, 0, 1, 0, 0]).await.unwrap();
+            let mut publish = mqtt_string("site/tls").unwrap();
+            publish.push(0);
+            publish.extend_from_slice(b"secure");
+            let mut packet = vec![0x30, publish.len() as u8];
+            packet.append(&mut publish);
+            socket.write_all(&packet).await.unwrap();
+        });
+        let mut task = mqtt_task(
+            json!({
+                "protocol": "MQTT",
+                "target": "127.0.0.1",
+                "port": address.port(),
+                "topic": "site/tls",
+                "mqttVersion": 5,
+                "tls": true,
+                "serverName": "localhost",
+                "caCertificateSecretId": "mqtt-ca"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        task.secrets.insert("mqtt-ca".into(), certificate_pem);
+        let result = collect_mqtt(&task, &NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result["value"], "secure");
+    }
+
+    #[tokio::test]
+    async fn reads_mqtt5_over_verified_mtls() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
+        use rustls::{pki_types::PrivatePkcs8KeyDer, server::WebPkiClientVerifier};
+        use std::sync::Arc;
+
+        let mut ca_parameters = CertificateParams::new(Vec::new()).unwrap();
+        ca_parameters.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = ca_parameters.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_parameters, ca_key);
+
+        let server_key = KeyPair::generate().unwrap();
+        let mut server_parameters = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        server_parameters
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let server_certificate = server_parameters.signed_by(&server_key, &issuer).unwrap();
+
+        let client_key = KeyPair::generate().unwrap();
+        let mut client_parameters = CertificateParams::new(Vec::new()).unwrap();
+        client_parameters
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ClientAuth);
+        let client_certificate = client_parameters.signed_by(&client_key, &issuer).unwrap();
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
+            .build()
+            .unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![server_certificate.der().clone()],
+                PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = acceptor.accept(socket).await.unwrap();
+            let (header, _) = mqtt_read_packet(&mut socket, super::REQUEST_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(header, 0x10);
+            socket.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+            let (header, _) = mqtt_read_packet(&mut socket, super::REQUEST_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(header, 0x82);
+            socket.write_all(&[0x90, 4, 0, 1, 0, 0]).await.unwrap();
+            let mut publish = mqtt_string("site/mtls").unwrap();
+            publish.push(0);
+            publish.extend_from_slice(b"mutual");
+            let mut packet = vec![0x30, publish.len() as u8];
+            packet.append(&mut publish);
+            socket.write_all(&packet).await.unwrap();
+        });
+        let mut task = mqtt_task(
+            json!({
+                "protocol": "MQTT",
+                "target": "127.0.0.1",
+                "port": address.port(),
+                "topic": "site/mtls",
+                "mqttVersion": 5,
+                "tls": true,
+                "serverName": "localhost",
+                "caCertificateSecretId": "mqtt-ca",
+                "clientCertificateSecretId": "mqtt-client-cert",
+                "clientPrivateKeySecretId": "mqtt-client-key"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        task.secrets.insert("mqtt-ca".into(), ca.pem());
+        task.secrets
+            .insert("mqtt-client-cert".into(), client_certificate.pem());
+        task.secrets
+            .insert("mqtt-client-key".into(), client_key.serialize_pem());
+        let result = collect_mqtt(&task, &NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result["value"], "mutual");
+    }
+
+    #[test]
+    fn rejects_partial_mtls_configuration_before_connecting() {
+        let task = mqtt_task(
+            json!({
+                "protocol": "MQTT",
+                "target": "127.0.0.1",
+                "topic": "site/tls",
+                "tls": true,
+                "clientCertificateSecretId": "client-cert"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let error = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(collect_mqtt(
+                &task,
+                &NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap(),
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("configured together"));
+    }
+
+    #[tokio::test]
+    async fn reads_qos_zero_publish_with_mqtt_311_defaults() {
+        let (listener, address) = mqtt_fixture().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (header, connect) = mqtt_read_packet(&mut socket, super::REQUEST_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(header, 0x10);
+            assert_eq!(&connect[0..7], b"\0\x04MQTT\x04");
+            socket.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+
+            let (header, subscribe) = mqtt_read_packet(&mut socket, super::REQUEST_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(header, 0x82);
+            assert_eq!(subscribe.last(), Some(&0));
+            socket.write_all(&[0x90, 3, 0, 1, 0]).await.unwrap();
+
+            let mut publish = mqtt_string("site/temperature").unwrap();
+            publish.extend_from_slice(br#"{"value":21.5}"#);
+            let mut packet = vec![0x30, publish.len() as u8];
+            packet.append(&mut publish);
+            socket.write_all(&packet).await.unwrap();
+        });
+        let task = mqtt_task(
+            json!({
+                "protocol": "MQTT",
+                "target": "127.0.0.1",
+                "port": address.port(),
+                "topic": "site/temperature"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let result = collect_mqtt(&task, &NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result["topic"], "site/temperature");
+        assert_eq!(result["value"]["value"], 21.5);
+    }
+
+    #[tokio::test]
+    async fn reads_mqtt5_connect_subscribe_and_publish_properties() {
+        let (listener, address) = mqtt_fixture().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (header, connect) = mqtt_read_packet(&mut socket, super::REQUEST_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(header, 0x10);
+            assert_eq!(&connect[0..7], b"\0\x04MQTT\x05");
+            assert_eq!(connect[10], 0, "CONNECT properties length");
+            socket.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+
+            let (header, subscribe) = mqtt_read_packet(&mut socket, super::REQUEST_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(header, 0x82);
+            assert_eq!(subscribe[2], 0, "SUBSCRIBE properties length");
+            socket.write_all(&[0x90, 4, 0, 1, 0, 0]).await.unwrap();
+
+            let mut publish = mqtt_string("site/state").unwrap();
+            publish.push(0);
+            publish.extend_from_slice(b"online");
+            let mut packet = vec![0x30, publish.len() as u8];
+            packet.append(&mut publish);
+            socket.write_all(&packet).await.unwrap();
+        });
+        let task = mqtt_task(
+            json!({
+                "protocol": "MQTT",
+                "target": "127.0.0.1",
+                "port": address.port(),
+                "topic": "site/state",
+                "mqttVersion": 5,
+                "qos": 0
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let result = collect_mqtt(&task, &NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result["value"], "online");
+    }
+
+    #[test]
+    fn rejects_nonzero_qos_and_wildcard_or_ambiguous_mqtt_configuration() {
+        let policy = NetworkPolicy::new(&["127.0.0.0/8".into()]).unwrap();
+        for payload in [
+            json!({"protocol":"MQTT","target":"127.0.0.1","topic":"site/+/state"}),
+            json!({"protocol":"MQTT","target":"127.0.0.1","topic":"site/state","qos":1}),
+            json!({"protocol":"MQTT","target":"127.0.0.1","topic":"site/state","mqttVersion":3}),
+            json!({"protocol":"MQTT","target":"127.0.0.1","topic":"site/state","tls":1}),
+            json!({"protocol":"MQTT","target":"127.0.0.1","topic":"site/state","transport":1}),
+            json!({"protocol":"MQTT","target":"127.0.0.1","topic":"site/state","tls":true,"transport":"tcp"}),
+        ] {
+            let task = mqtt_task(payload.as_object().unwrap().clone());
+            let error = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(collect_mqtt(&task, &policy))
+                .unwrap_err();
+            assert!(!error.to_string().is_empty());
+        }
+    }
 
     #[test]
     fn parses_bounded_netgear_attached_device_soap_inventory() {

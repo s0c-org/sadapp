@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "id": "agent-service",
+      "interval_seconds": 60,
+      "capabilities": ["read_services"],
+      "runner": "service",
+      "parameters": {
+        "unit": "sadapp-host-agent.service"
+      }
+    },
+    {
+      "id": "agent-process",
+      "interval_seconds": 60,
+      "capabilities": ["read_processes"],
+      "runner": "process",
+      "parameters": {
+        "name": "sadapp-host-agent"
+      }
+    },
+    {
+      "id": "agent-state-directory",
+      "interval_seconds": 300,
+      "capabilities": ["read_filesystem"],
+      "runner": "directory",
+      "parameters": {
+        "path": "/var/lib/sadapp-host-agent"
+      }
+    }
+  ],
+  "command_allowlist": []
+}

@@ -108,6 +108,37 @@ REST discovery does not guess API paths or send credentials. `COLLECT_SNMP`
 still uses approved profiles and vaulted credentials for metric polling; the
 no-auth discovery probe only reads the standard sysObjectID OID.
 
+## MQTT and local topology evidence
+
+MQTT collection remains subscribe-only and read-only. Tasks default to MQTT
+3.1.1, TCP, one exact topic and QoS 0. The task may opt into MQTT 5 with
+`mqttVersion: 5`; any other version, QoS other than 0, wildcard topic, or
+different-topic PUBLISH is rejected. Connect and subscribe each have a
+five-second deadline, the first publish read has a ten-second deadline, and
+the complete operation is limited to twenty seconds. MQTT packets and payloads
+are bounded to 256 KiB.
+
+TLS is opt-in with `tls: true` (or `transport: "tls"`) and always verifies the
+server certificate. The task can supply `serverName` plus vault references in
+`caCertificateSecretId`, or use bundled web PKI roots. Mutual TLS requires both
+`clientCertificateSecretId` and `clientPrivateKeySecretId`; a partial pair is
+rejected. Credential, CA and private-key secret values remain lease-local and
+are never included in diagnostics or results. The collector advertises separate
+`mqtt5`, `mqtt_tls` and `mqtt_mtls` capabilities in addition to the existing
+`mqtt` capability. These are interoperability capabilities, not vendor or
+broker certification.
+
+Discovery also attempts a bounded read-only `lldpctl -f json0` lookup on the
+collector host. The command has a two-second deadline and 1 MiB output bound;
+failure is diagnostic and never fails host discovery. At most 128 LLDP/CDP
+neighbor observations, with bounded textual fields, are stored under
+`topologyEvidence` in the existing discovery task-result JSON. Missing
+`lldpctl`, missing privileges, empty neighbor tables and parse limits remain
+explicit diagnostics. This evidence is passive daemon output from the
+collector's local link segment: it is not a complete or authenticated network
+topology, and the collector does not transmit frames or change interface state.
+No Prisma migration or control-plane result shape change is required.
+
 ## Network policy
 
 The collector starts with no allowed CIDRs and cannot perform network tasks until a valid heartbeat configuration or `REFRESH_CONFIG` task is applied. Accepted ranges are limited to RFC1918, IPv4 loopback/link-local, and IPv6 ULA/loopback/link-local. Public, CGNAT, multicast, documentation, benchmark, and unspecified ranges are rejected. Hostnames are accepted only when every resolved address is allowed, and HTTP clients are pinned to those validated addresses with redirects disabled.

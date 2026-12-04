@@ -58,6 +58,7 @@ use crate::{
     network_policy::{NetworkPolicy, MAX_DISCOVERY_HOSTS},
     runtime_config::{self, CollectorConfig, SharedCollectorConfig},
     spool::Spool,
+    topology,
 };
 
 const MAX_DISCOVERY_PORTS: usize = 32;
@@ -917,6 +918,27 @@ async fn discover_link_layer(
     }
 }
 
+async fn discover_topology(context: &TaskContext) -> topology::TopologyDiscovery {
+    let args = ["-f", "json0"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let output = timeout(
+        Duration::from_secs(2),
+        context
+            .command_executor
+            .run_bounded("lldpctl", &args, topology::MAX_COMMAND_BYTES),
+    )
+    .await;
+    match output {
+        Ok(Ok(Some(output))) if output.success => {
+            topology::parse_lldpctl(&output.stdout).unwrap_or_else(|_| topology::parse_failure())
+        }
+        Ok(Ok(None)) => topology::command_limit_exceeded(),
+        _ => topology::command_unavailable(),
+    }
+}
+
 async fn discover(context: &TaskContext, payload: &Map<String, Value>) -> TaskOutcome {
     let cidr = text(payload, "cidr")?
         .parse::<IpNet>()
@@ -1022,6 +1044,8 @@ async fn discover(context: &TaskContext, payload: &Map<String, Value>) -> TaskOu
     }
     let link_layer = discover_link_layer(context, cidr, &addresses).await;
     let link_layer_observation_count = link_layer.observations.len();
+    let topology = discover_topology(context).await;
+    let topology_observation_count = topology.evidence.len();
     let observed_at = chrono::Utc::now().to_rfc3339();
     for observation in link_layer.observations {
         if !scanned_targets.contains(&observation.address) {
@@ -1048,12 +1072,13 @@ async fn discover(context: &TaskContext, payload: &Map<String, Value>) -> TaskOu
             .await
             .map_err(TaskError::internal)?;
     }
-    tracing::info!(cidr = %cidr, scanned_hosts = addresses_len(cidr), candidates_submitted = candidates.len(), multicast_candidates = multicast_count, "local network discovery completed");
+    tracing::info!(cidr = %cidr, scanned_hosts = addresses_len(cidr), candidates_submitted = candidates.len(), multicast_candidates = multicast_count, topology_observations = topology_observation_count, "local network discovery completed");
     Ok(json_object(json!({
         "scannedHosts": addresses_len(cidr),
         "candidatesSubmitted": candidates.len(),
         "multicastCandidates": multicast_count,
         "linkLayerObservationCount": link_layer_observation_count,
+        "topologyEvidence": topology::evidence_result(topology),
         "diagnostics": link_layer.diagnostics,
     })))
 }

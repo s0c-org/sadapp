@@ -27,6 +27,8 @@ use sysinfo::{
     RefreshKind, System,
 };
 
+#[cfg(not(windows))]
+mod custom_checks;
 #[cfg(any(windows, test))]
 mod tray_status;
 #[cfg(windows)]
@@ -86,6 +88,8 @@ struct SlowCollectorSnapshot {
 struct CollectorSnapshots {
     medium: Option<MediumCollectorSnapshot>,
     slow: Option<SlowCollectorSnapshot>,
+    #[cfg(not(windows))]
+    custom: Option<custom_checks::CustomChecksSnapshot>,
 }
 
 #[derive(Clone)]
@@ -204,6 +208,8 @@ struct AgentHealth {
     collectors: Vec<CollectorHealth>,
     configuration: ConfigurationHealth,
     update: AgentUpdateHealth,
+    #[cfg(not(windows))]
+    custom_checks: custom_checks::CustomChecksHealth,
 }
 
 fn collector_due(
@@ -509,6 +515,8 @@ struct ServerStatus {
     virtualization_metrics: Option<VirtualizationMetrics>,
     smartctl: Option<Value>,
     agent_health: AgentHealth,
+    #[cfg(not(windows))]
+    custom_checks: Option<custom_checks::CustomChecksSnapshot>,
 }
 
 /// Resource footprint of this Sadapp agent process, separate from host telemetry.
@@ -1258,6 +1266,10 @@ fn run_agent(
     let collector_snapshots = Arc::new(Mutex::new(CollectorSnapshots::default()));
     let medium_in_flight = Arc::new(AtomicBool::new(false));
     let slow_in_flight = Arc::new(AtomicBool::new(false));
+    #[cfg(not(windows))]
+    let custom_checks = Arc::new(custom_checks::CustomCheckRuntime::from_environment()?);
+    #[cfg(not(windows))]
+    let custom_checks_in_flight = Arc::new(AtomicBool::new(false));
     let initial_collection_at = registration_once.then(unix_timestamp);
     if registration_once {
         let mut snapshots = collector_snapshots
@@ -1269,9 +1281,15 @@ fn run_agent(
             &update_lifecycle,
             slow_interval_seconds,
         ));
+        #[cfg(not(windows))]
+        {
+            snapshots.custom = Some(custom_checks.collect_due(&shutdown_requested));
+        }
     }
     let mut medium_last_started_at = initial_collection_at;
     let mut slow_last_started_at = initial_collection_at;
+    #[cfg(not(windows))]
+    let mut custom_checks_last_started_at = initial_collection_at;
     let mut last_docker_sent_at = 0_u64;
     let mut last_logs_sent_at = 0_u64;
     let mut last_updates_sent_at = 0_u64;
@@ -1363,6 +1381,23 @@ fn run_agent(
                 slow_interval_seconds,
             );
         }
+        #[cfg(not(windows))]
+        if !final_cycle
+            && collector_due(
+                now,
+                custom_checks_last_started_at,
+                custom_checks.min_interval_seconds(),
+                custom_checks_in_flight.load(Ordering::Acquire),
+            )
+        {
+            custom_checks_last_started_at = Some(now);
+            spawn_custom_checks_collector(
+                Arc::clone(&custom_checks),
+                Arc::clone(&shutdown_requested),
+                Arc::clone(&collector_snapshots),
+                Arc::clone(&custom_checks_in_flight),
+            );
+        }
 
         render_status_screen(
             if registration_once {
@@ -1387,6 +1422,10 @@ fn run_agent(
             &configuration_health,
             &update_lifecycle,
             interval.as_secs(),
+            #[cfg(not(windows))]
+            snapshots.custom.as_ref(),
+            #[cfg(not(windows))]
+            &custom_checks,
         );
         log_status_snapshot(configured_log_level, &status);
 
@@ -2469,6 +2508,26 @@ fn spawn_slow_collector(
     });
 }
 
+#[cfg(not(windows))]
+fn spawn_custom_checks_collector(
+    runtime: Arc<custom_checks::CustomCheckRuntime>,
+    shutdown_requested: Arc<AtomicBool>,
+    snapshots: Arc<Mutex<CollectorSnapshots>>,
+    in_flight: Arc<AtomicBool>,
+) {
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    thread::spawn(move || {
+        let snapshot = runtime.collect_due(&shutdown_requested);
+        snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .custom = Some(snapshot);
+        in_flight.store(false, Ordering::Release);
+    });
+}
+
 fn collect_slow_snapshot(
     host_name: &str,
     update_lifecycle: &UpdateLifecycleState,
@@ -2608,6 +2667,8 @@ fn gather_status(
     configuration_health: &ConfigurationHealth,
     update_lifecycle: &UpdateLifecycleState,
     interval_seconds: u64,
+    #[cfg(not(windows))] custom: Option<&custom_checks::CustomChecksSnapshot>,
+    #[cfg(not(windows))] custom_checks_runtime: &custom_checks::CustomCheckRuntime,
 ) -> ServerStatus {
     let heartbeat_started = Instant::now();
     sys.refresh_cpu_all();
@@ -2642,6 +2703,25 @@ fn gather_status(
     }
     if let Some(snapshot) = slow {
         collector_health.extend(snapshot.health.clone());
+    }
+    #[cfg(not(windows))]
+    if let Some(snapshot) = custom {
+        collector_health.extend(snapshot.results.iter().map(|result| {
+            CollectorHealth {
+                name: format!("custom:{}", result.id),
+                status: match result.status.as_str() {
+                    "ok" => "healthy",
+                    "warning" => "degraded",
+                    _ => "failed",
+                }
+                .into(),
+                last_collected_at: result.observed_at,
+                duration_ms: result.duration_ms,
+                interval_seconds: result.interval_seconds,
+                last_error: (!matches!(result.status.as_str(), "ok"))
+                    .then(|| result.message.clone()),
+            }
+        }));
     }
 
     ServerStatus {
@@ -2720,6 +2800,8 @@ fn gather_status(
         docker_metrics: medium.and_then(|snapshot| snapshot.docker_metrics.clone()),
         virtualization_metrics: medium.and_then(|snapshot| snapshot.virtualization_metrics.clone()),
         smartctl: slow.and_then(|snapshot| snapshot.smartctl.clone()),
+        #[cfg(not(windows))]
+        custom_checks: custom.cloned(),
         agent_health: AgentHealth {
             contract_version: 1,
             reported_at: timestamp,
@@ -2733,6 +2815,8 @@ fn gather_status(
                 verification_mode: update_lifecycle.verification_mode.clone(),
                 rollback_result: update_lifecycle.rollback_result.clone(),
             },
+            #[cfg(not(windows))]
+            custom_checks: custom_checks_runtime.health(custom),
         },
     }
 }
@@ -3144,6 +3228,43 @@ mod tests {
         );
         assert!(reloaded.due_item(expected_next_attempt.unwrap()).is_some());
         let _ = fs::remove_file(path);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn telemetry_queue_preserves_normalized_custom_check_results() {
+        let path = temp_queue_path("custom-checks");
+        let runtime = custom_checks::CustomCheckRuntime::builtin();
+        let snapshot = runtime.collect_due(&AtomicBool::new(false));
+        let payload = json!({
+            "timestamp": 42,
+            "custom_checks": snapshot,
+        });
+        assert_eq!(
+            payload["custom_checks"]["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let mut queue = TelemetryQueue::open(path.clone(), 2).expect("open queue");
+        queue.enqueue("host", 42, payload.clone(), 100).unwrap();
+        let reloaded = TelemetryQueue::open(path.clone(), 2).expect("reload queue");
+        assert_eq!(
+            reloaded.due_item(u64::MAX).unwrap().payload["custom_checks"]["trust_mode"],
+            "built_in"
+        );
+        assert!(
+            reloaded.due_item(u64::MAX).unwrap().payload["custom_checks"]["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|result| result["metrics"].is_array()
+                    && result["checks"].is_array()
+                    && result["logs"].is_array())
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

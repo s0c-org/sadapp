@@ -10,4 +10,5 @@ pub mod protocols;
 pub mod runtime_config;
 pub mod spool;
 pub mod tasks;
+pub mod topology;
 pub mod tr064;
