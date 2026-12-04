@@ -11,6 +11,7 @@ $readmePath = Join-Path $repoRoot 'host-agent\packaging\windows\README.md'
 $updateScriptPath = Join-Path $repoRoot 'host-agent\src\windows_update_inventory.ps1'
 $traySourcePath = Join-Path $repoRoot 'host-agent\src\bin\sadapp-host-agent-tray.rs'
 $trayImagePath = Join-Path $repoRoot 'host-agent\src\bin\sadapp-tray.rgba'
+$gpuSourcePath = Join-Path $repoRoot 'host-agent\src\windows_gpu.rs'
 
 function Assert-Static {
     param(
@@ -206,5 +207,13 @@ Assert-Static ($smokeScript.Contains('--setup') -and $smokeScript.Contains('--va
     $smokeScript.Contains("'/famus'")) `
     'Native acceptance must cover guided setup, actual crash recovery and MSI repair.'
 Assert-Static ($readme.Contains('SmartScreen')) 'The alpha download instructions must explain the SmartScreen warning.'
+$gpuSource = Get-Content -LiteralPath $gpuSourcePath -Raw
+Assert-Static ($gpuSource.Contains('CreateDXGIFactory1') -and
+    $gpuSource.Contains('collect_intel') -and
+    $gpuSource.Contains('0x8086')) `
+    'Windows Intel inventory must use the native DXGI adapter API and Intel vendor filter.'
+Assert-Static ($readme.Contains('Intel adapters are now inventoried read-only through DXGI') -and
+    $readme.Contains('they are not synthesized from adapter presence.')) `
+    'Windows Intel GPU documentation must distinguish DXGI inventory from unsupported dynamic readings.'
 
 Write-Output 'Windows packaging static checks passed.'

@@ -1,5 +1,8 @@
 SadApp host agent quick usage
 
+See [PLATFORM_COMPATIBILITY.md](PLATFORM_COMPATIBILITY.md) for the current,
+evidence-based operating-system and packaging matrix.
+
 Collector health durations describe local collection work, not network latency.
 Disk duration covers disk inventory collection; the shared system refresh is
 not attributed to disk. New agent versions report fractional milliseconds;
@@ -127,8 +130,10 @@ to 30 for finer sampling). These are driver measurements, not game FPS or frame 
 Windows agent 0.2.9 adds NVIDIA `nvidia-smi.exe` and AMD Radeon driver-native ADL
 readouts (no Windows AMD SMI installation needed). Queries use trusted system
 paths and an eight-second deadline; unsupported driver sensors stay unavailable.
-Intel GPU telemetry on Windows is not yet supported. GPU collector status is
-shown in the UI even when no readings are available.
+Windows Intel adapters are read-only DXGI inventory entries with adapter
+identity and dedicated VRAM only. Dynamic Intel utilization, used memory,
+temperature, clocks, power and fan readings are not yet supported. GPU
+collector status is shown in the UI even when no readings are available.
 
 Stable and canary updates use the operating system package manager. APT Release/Packages metadata
 and RPM packages/repository metadata are signed, so artifact verification remains in the native

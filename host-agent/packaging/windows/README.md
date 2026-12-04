@@ -140,7 +140,10 @@ Version 0.2.9 adds NVIDIA GPU telemetry through the driver-provided
 `atiadlxx.dll` ADL API. No separate AMD SMI installation is required on Windows.
 Driver-dependent readings include utilization, edge/hotspot temperatures,
 core/memory clocks, VRAM, power and fan percentage. Missing sensors remain
-unavailable, not zero; Intel Windows GPU telemetry is not yet supported.
+unavailable, not zero. Intel adapters are now inventoried read-only through
+DXGI, reporting adapter identity and dedicated VRAM only. Intel utilization,
+used memory, temperature, clocks, power and fan readings remain unavailable;
+they are not synthesized from adapter presence.
 Queries are read-only and isolated with an eight-second deadline. The service
 does not search the working directory or a user-controlled PATH for tools/DLLs.
 Hardware and Server detail pages automatically show reported GPU gauges and

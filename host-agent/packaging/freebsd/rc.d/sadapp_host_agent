@@ -1,0 +1,24 @@
+#!/bin/sh
+
+# PROVIDE: sadapp_host_agent
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=sadapp_host_agent
+rcvar=sadapp_host_agent_enable
+pidfile=/var/run/sadapp-host-agent.pid
+command=/usr/sbin/daemon
+command_args="-p ${pidfile} -o /var/log/sadapp-host-agent/agent.log /usr/local/libexec/sadapp-host-agent-run"
+
+start_precmd=sadapp_host_agent_prestart
+sadapp_host_agent_prestart()
+{
+  install -d -m 0700 -o root -g wheel /usr/local/etc/sadapp-host-agent
+  install -d -m 0700 -o root -g wheel /var/lib/sadapp-host-agent
+  install -d -m 0750 -o root -g wheel /var/log/sadapp-host-agent
+}
+
+load_rc_config "$name"
+run_rc_command "$1"

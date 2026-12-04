@@ -6,6 +6,7 @@ use std::mem::{size_of, transmute};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows_sys::Win32::{
     Foundation::FreeLibrary,
     System::{
@@ -161,6 +162,14 @@ pub fn collect() -> Vec<GpuInfo> {
         Ok(amd) => devices.extend(amd),
         Err(error) => warn(&format!("AMD GPU collection failed: {error}")),
     }
+    match std::env::current_exe()
+        .map_err(|error| -> Box<dyn Error> { error.into() })
+        .and_then(|exe| bounded_gpu_output(Command::new(exe).arg("--gpu-probe-intel")))
+        .and_then(|output| serde_json::from_str::<Vec<GpuInfo>>(&output).map_err(Into::into))
+    {
+        Ok(intel) => devices.extend(intel),
+        Err(error) => warn(&format!("Intel GPU collection failed: {error}")),
+    }
     devices.sort_by(|a, b| a.id.cmp(&b.id));
     devices
 }
@@ -180,6 +189,52 @@ fn sensor(log: &PerformanceLog, id: usize, maximum: f32) -> Option<f32> {
     let reading = log.sensors.get(id)?;
     let value = reading.value as f32;
     (reading.supported != 0 && value >= 0.0 && value <= maximum).then_some(value)
+}
+
+pub fn collect_intel() -> Result<Vec<GpuInfo>, Box<dyn Error>> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    let mut devices = Vec::new();
+    for index in 0..64 {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(_) => break,
+        };
+        let desc = unsafe { adapter.GetDesc1()? };
+        if desc.VendorId != 0x8086 {
+            continue;
+        }
+        let name = String::from_utf16_lossy(&desc.Description)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        devices.push(GpuInfo {
+            id: format!(
+                "intel:{:04x}:{:04x}:{:08x}:{:04x}:{:08x}:{:08x}",
+                desc.VendorId,
+                desc.DeviceId,
+                desc.SubSysId,
+                desc.Revision,
+                desc.AdapterLuid.HighPart as u32,
+                desc.AdapterLuid.LowPart
+            ),
+            name,
+            vendor: "Intel".into(),
+            driver_version: None,
+            pci_bus_id: None,
+            utilization_percent: None,
+            memory_total_bytes: (desc.DedicatedVideoMemory > 0)
+                .then_some(desc.DedicatedVideoMemory as u64),
+            memory_used_bytes: None,
+            temperature_celsius: None,
+            hotspot_temperature_celsius: None,
+            power_draw_watts: None,
+            power_limit_watts: None,
+            fan_speed_percent: None,
+            core_clock_mhz: None,
+            memory_clock_mhz: None,
+        });
+    }
+    Ok(devices)
 }
 
 pub fn collect_amd() -> Result<Vec<GpuInfo>, Box<dyn Error>> {

@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+config=/usr/local/etc/sadapp-host-agent/agent.env
+
+if [ ! -f "$config" ] || [ -L "$config" ]; then
+  echo "Missing regular configuration: $config" >&2
+  exit 78
+fi
+
+if [ "$(stat -f '%Su:%Lp' "$config")" != "root:600" ]; then
+  echo "Configuration must be owned by root with mode 0600: $config" >&2
+  exit 78
+fi
+
+umask 077
+set -a
+. "$config"
+set +a
+exec /usr/local/bin/sadapp-host-agent

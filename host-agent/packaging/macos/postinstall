@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+
+config_dir=/usr/local/etc/sadapp-host-agent
+if [ -L "$config_dir" ]; then
+  echo "Refusing symlinked configuration directory: $config_dir" >&2
+  exit 1
+fi
+install -d -m 0700 -o root -g wheel "$config_dir"
+install -d -m 0700 -o root -g wheel /var/lib/sadapp-host-agent
+install -d -m 0750 -o root -g wheel /var/log/sadapp-host-agent
+
+config=/usr/local/etc/sadapp-host-agent/agent.env
+if [ -L "$config" ] || { [ -e "$config" ] && [ ! -f "$config" ]; }; then
+  echo "Refusing non-regular configuration: $config" >&2
+  exit 1
+fi
+if [ ! -e "$config" ]; then
+  umask 077
+  cat > "$config" <<'EOF'
+# Configure enrollment before loading org.sadapp.host-agent.
+# API_ENDPOINT=https://sadapp.org/api/v1/agent
+# API_KEY_ID=
+# API_KEY_SECRET=
+# API_INTERVAL_SECONDS=30
+API_UPDATE_CHANNEL=stable
+API_QUEUE_PATH=/var/lib/sadapp-host-agent/telemetry-queue.json
+API_UPDATE_STATE_PATH=/var/lib/sadapp-host-agent/update-state.json
+EOF
+fi
+chown root:wheel "$config"
+chmod 0600 "$config"
+
+exit 0

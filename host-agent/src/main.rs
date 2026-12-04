@@ -153,12 +153,8 @@ impl CollectorHealth {
         available: bool,
         unavailable_message: Option<&str>,
     ) -> Self {
-        if cfg!(windows) && matches!(name, "sensors" | "docker" | "virtualization") {
-            return Self::unsupported(
-                name,
-                interval_seconds,
-                "Not supported by the Windows prototype",
-            );
+        if let Some(reason) = Self::collector_unsupported_reason(name) {
+            return Self::unsupported(name, interval_seconds, reason);
         }
         Self {
             name: name.to_string(),
@@ -176,6 +172,25 @@ impl CollectorHealth {
                     .to_string()
             }),
         }
+    }
+
+    fn collector_unsupported_reason(name: &str) -> Option<&'static str> {
+        if cfg!(windows) && matches!(name, "sensors" | "docker" | "virtualization") {
+            return Some("Not supported by the Windows prototype");
+        }
+        if !cfg!(target_os = "linux") && name == "sensors" {
+            return Some("Hardware sensors are not supported on this operating system");
+        }
+        if !cfg!(target_os = "linux") && name == "virtualization" {
+            return Some("Hypervisor guest inventory is not supported on this operating system");
+        }
+        if !cfg!(any(target_os = "linux", windows)) && name == "gpu" {
+            return Some("GPU telemetry is not supported on this operating system");
+        }
+        if !cfg!(any(target_os = "linux", windows)) && name == "ports" {
+            return Some("Listening port inventory is not supported on this operating system");
+        }
+        None
     }
 }
 
@@ -977,6 +992,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     if env::args().len() == 2 && env::args().nth(1).as_deref() == Some("--gpu-probe-amd") {
         println!("{}", serde_json::to_string(&windows_gpu::collect_amd()?)?);
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if env::args().len() == 2 && env::args().nth(1).as_deref() == Some("--gpu-probe-intel") {
+        println!("{}", serde_json::to_string(&windows_gpu::collect_intel()?)?);
         return Ok(());
     }
     if env::args().len() == 2 && env::args().nth(1).as_deref() == Some("--version") {
@@ -1821,10 +1841,10 @@ fn collect_static_inventory(
             .map(|cpu| cpu.brand().to_string())
             .unwrap_or_else(|| String::from("unknown")),
         cpu_frequency_mhz: average_cpu_frequency_mhz(sys),
-        aes_ni_enabled: (!cfg!(windows)).then_some(aes_ni_enabled),
-        virtualization_hw_enabled: (!cfg!(windows)).then_some(virtualization_hw_enabled),
+        aes_ni_enabled: cfg!(target_os = "linux").then_some(aes_ni_enabled),
+        virtualization_hw_enabled: cfg!(target_os = "linux").then_some(virtualization_hw_enabled),
         distro: System::long_os_version().unwrap_or_else(|| String::from("unknown")),
-        vm_type: (!cfg!(windows)).then(detect_vm_type),
+        vm_type: cfg!(target_os = "linux").then(detect_vm_type),
         ipv4_online: startup_network.ipv4_online,
         ipv6_online: startup_network.ipv6_online,
         ipv4_network_info: startup_network.ipv4_network_info.clone(),
@@ -1841,9 +1861,13 @@ fn collect_static_inventory(
             {
                 windows::timezone()
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
             {
                 Some(detect_timezone())
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                None
             }
         },
         machine_id: detect_machine_id(),
@@ -2165,11 +2189,13 @@ fn collect_sysfs_gpu_metrics(skip_nvidia: bool) -> Vec<GpuInfo> {
 fn collect_gpu_metrics() -> Vec<GpuInfo> {
     #[cfg(windows)]
     return windows_gpu::collect();
-    #[cfg(not(windows))]
-    collect_linux_gpu_metrics()
+    #[cfg(target_os = "linux")]
+    return collect_linux_gpu_metrics();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    return Vec::new();
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn collect_linux_gpu_metrics() -> Vec<GpuInfo> {
     let base_query = "--query-gpu=index,name,uuid,driver_version,pci.bus_id,utilization.gpu,memory.total,memory.used,temperature.gpu,power.draw,power.limit,fan.speed";
     let clock_query = format!("{base_query},clocks.current.graphics,clocks.current.memory");
@@ -2213,7 +2239,7 @@ fn read_sysfs_u64(path: &Path) -> Option<u64> {
 }
 
 fn collect_hwmon_sensors() -> (Vec<TemperatureSensor>, Vec<FanSensor>) {
-    if cfg!(windows) {
+    if !cfg!(target_os = "linux") {
         return (Vec::new(), Vec::new());
     }
     let mut temperatures = Vec::new();
@@ -2279,7 +2305,7 @@ fn collect_hwmon_sensors() -> (Vec<TemperatureSensor>, Vec<FanSensor>) {
     (temperatures, fans)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn collect_listening_ports() -> Vec<ListeningPort> {
     let mut ports = Vec::new();
     for (protocol, path, listening_state) in [
@@ -2387,7 +2413,7 @@ fn collect_medium_snapshot(interval_seconds: u64) -> MediumCollectorSnapshot {
     let process_health =
         CollectorHealth::completed("processes", process_started, interval_seconds, true, None);
     let ports_started = Instant::now();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     let (listening_ports, ports_error) = (collect_listening_ports(), None::<String>);
     #[cfg(windows)]
     let (listening_ports, ports_error) = match windows_ports::collect() {
@@ -2397,6 +2423,11 @@ fn collect_medium_snapshot(interval_seconds: u64) -> MediumCollectorSnapshot {
             (Vec::new(), Some(error.to_string()))
         }
     };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let (listening_ports, ports_error) = (
+        Vec::new(),
+        Some(String::from("Listening port inventory unsupported")),
+    );
     let ports_health = CollectorHealth::completed(
         "ports",
         ports_started,
@@ -2416,7 +2447,7 @@ fn collect_medium_snapshot(interval_seconds: u64) -> MediumCollectorSnapshot {
         interval_seconds,
         !cfg!(windows) || !gpu_devices.is_empty(),
         Some(
-            "No supported GPU readings. NVIDIA requires nvidia-smi; AMD requires its driver telemetry API on Windows or DRM/sysfs on Linux. Check agent logs for driver/query errors.",
+            "No supported GPU readings. Windows requires driver-provided NVIDIA/AMD telemetry or an Intel DXGI adapter; Linux uses vendor tools or DRM/sysfs. Check agent logs for driver/query errors.",
         ),
     );
     let docker_started = Instant::now();
@@ -4493,6 +4524,9 @@ fn collect_update_status(
     host_name: &str,
     lifecycle: &UpdateLifecycleState,
 ) -> Option<UpdateStatusPayload> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let package_manager = detect_package_manager()?;
     let (pending_updates, pending_security_updates, sample_packages) =
         match package_manager.as_str() {
