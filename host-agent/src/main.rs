@@ -422,6 +422,71 @@ struct DiskInfo {
     file_system: String,
 }
 
+#[cfg(target_os = "linux")]
+fn parse_zpool_disks(output: &str) -> Vec<DiskInfo> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let name = fields.next()?.to_string();
+            let total_bytes = fields.next()?.parse().ok()?;
+            let available_bytes = fields.next()?.parse().ok()?;
+            Some(DiskInfo {
+                mount_point: format!("/{name}"),
+                name,
+                total_bytes,
+                available_bytes,
+                file_system: "zfs".to_string(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_zpool_disks() -> Vec<DiskInfo> {
+    let program = ["/usr/sbin/zpool", "/sbin/zpool", "/usr/bin/zpool"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file());
+    let Some(program) = program else {
+        return Vec::new();
+    };
+    let output = match Command::new("timeout")
+        .args(["8s", program, "list", "-H", "-p", "-o", "name,size,free"])
+        .output()
+    {
+        Ok(output) if output.status.success() && output.stdout.len() <= 1024 * 1024 => output,
+        Ok(output) => {
+            eprintln!("ZFS pool inventory failed (status {})", output.status);
+            return Vec::new();
+        }
+        Err(error) => {
+            eprintln!("ZFS pool inventory could not execute {program}: {error}");
+            return Vec::new();
+        }
+    };
+    parse_zpool_disks(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn collect_zpool_disks() -> Vec<DiskInfo> {
+    Vec::new()
+}
+
+fn merge_disk_inventory(mut disks: Vec<DiskInfo>, zfs_pools: Vec<DiskInfo>) -> Vec<DiskInfo> {
+    for pool in zfs_pools {
+        if let Some(existing) = disks.iter_mut().find(|disk| {
+            disk.file_system.eq_ignore_ascii_case("zfs")
+                && (disk.name.eq_ignore_ascii_case(&pool.name)
+                    || disk.mount_point.eq_ignore_ascii_case(&pool.mount_point))
+        }) {
+            *existing = pool;
+        } else {
+            disks.push(pool);
+        }
+    }
+    disks
+}
+
 #[derive(Clone, Serialize)]
 struct NetworkInterface {
     name: String,
@@ -2378,6 +2443,7 @@ fn collect_medium_snapshot(interval_seconds: u64) -> MediumCollectorSnapshot {
             file_system: disk.file_system().to_string_lossy().into_owned(),
         })
         .collect();
+    let disk_devices = merge_disk_inventory(disk_devices, collect_zpool_disks());
     let disk_health =
         CollectorHealth::completed("disk", disk_started, interval_seconds, true, None);
     let network_started = Instant::now();
@@ -2854,6 +2920,41 @@ fn gather_status(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn zpool_capacity_replaces_misleading_dataset_capacity() {
+        use super::*;
+
+        let pools = parse_zpool_disks(
+            "ZFS_3TB\t3000000000000\t2900000000000\nWD-Blue\t3000000000000\t2800000000000\n",
+        );
+        let merged = merge_disk_inventory(
+            vec![
+                DiskInfo {
+                    name: "ZFS_3TB".to_string(),
+                    mount_point: "/ZFS_3TB".to_string(),
+                    total_bytes: 772_260_364_288,
+                    available_bytes: 772_260_233_216,
+                    file_system: "zfs".to_string(),
+                },
+                DiskInfo {
+                    name: "/dev/mapper/pve-root".to_string(),
+                    mount_point: "/".to_string(),
+                    total_bytes: 100,
+                    available_bytes: 40,
+                    file_system: "ext4".to_string(),
+                },
+            ],
+            pools,
+        );
+
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].total_bytes, 3_000_000_000_000);
+        assert_eq!(merged[0].available_bytes, 2_900_000_000_000);
+        assert_eq!(merged[1].name, "/dev/mapper/pve-root");
+        assert_eq!(merged[2].name, "WD-Blue");
+    }
+
     #[test]
     fn agent_refresh_collects_needed_process_fields_without_unused_details() {
         use super::*;
