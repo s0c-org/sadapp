@@ -2303,14 +2303,22 @@ fn read_sysfs_u64(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-fn collect_hwmon_sensors() -> (Vec<TemperatureSensor>, Vec<FanSensor>) {
+fn collect_hwmon_sensors() -> (Vec<TemperatureSensor>, Vec<FanSensor>, Option<String>) {
     if !cfg!(target_os = "linux") {
-        return (Vec::new(), Vec::new());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Some("Hardware sensors are not supported by this platform".to_string()),
+        );
     }
     let mut temperatures = Vec::new();
     let mut fans = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
-        return (temperatures, fans);
+        return (
+            temperatures,
+            fans,
+            Some("Linux hardware sensor inventory is unavailable".to_string()),
+        );
     };
 
     for entry in entries.flatten() {
@@ -2367,12 +2375,15 @@ fn collect_hwmon_sensors() -> (Vec<TemperatureSensor>, Vec<FanSensor>) {
 
     temperatures.sort_by(|left, right| left.name.cmp(&right.name));
     fans.sort_by(|left, right| left.name.cmp(&right.name));
-    (temperatures, fans)
+    let error = (temperatures.is_empty() && fans.is_empty())
+        .then(|| "No temperature or fan sensors were reported by this host".to_string());
+    (temperatures, fans, error)
 }
 
 #[cfg(target_os = "linux")]
-fn collect_listening_ports() -> Vec<ListeningPort> {
+fn collect_listening_ports() -> Result<Vec<ListeningPort>, String> {
     let mut ports = Vec::new();
+    let mut readable_sources = 0;
     for (protocol, path, listening_state) in [
         ("tcp", "/proc/net/tcp", "0A"),
         ("tcp6", "/proc/net/tcp6", "0A"),
@@ -2382,6 +2393,7 @@ fn collect_listening_ports() -> Vec<ListeningPort> {
         let Ok(contents) = fs::read_to_string(path) else {
             continue;
         };
+        readable_sources += 1;
         for row in contents.lines().skip(1) {
             let fields: Vec<&str> = row.split_whitespace().collect();
             let Some(local_address) = fields.get(1) else {
@@ -2408,7 +2420,10 @@ fn collect_listening_ports() -> Vec<ListeningPort> {
     });
     ports.dedup_by(|left, right| left.protocol == right.protocol && left.port == right.port);
     ports.truncate(100);
-    ports
+    if readable_sources == 0 {
+        return Err("Linux listening-port proc files are unavailable".to_string());
+    }
+    Ok(ports)
 }
 
 fn agent_process_refresh_kind() -> ProcessRefreshKind {
@@ -2480,7 +2495,10 @@ fn collect_medium_snapshot(interval_seconds: u64) -> MediumCollectorSnapshot {
         CollectorHealth::completed("processes", process_started, interval_seconds, true, None);
     let ports_started = Instant::now();
     #[cfg(target_os = "linux")]
-    let (listening_ports, ports_error) = (collect_listening_ports(), None::<String>);
+    let (listening_ports, ports_error) = match collect_listening_ports() {
+        Ok(ports) => (ports, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     #[cfg(windows)]
     let (listening_ports, ports_error) = match windows_ports::collect() {
         Ok(ports) => (ports, None),
@@ -2502,9 +2520,14 @@ fn collect_medium_snapshot(interval_seconds: u64) -> MediumCollectorSnapshot {
         ports_error.as_deref(),
     );
     let sensors_started = Instant::now();
-    let (temperature_sensors, fan_sensors) = collect_hwmon_sensors();
-    let sensors_health =
-        CollectorHealth::completed("sensors", sensors_started, interval_seconds, true, None);
+    let (temperature_sensors, fan_sensors, sensors_error) = collect_hwmon_sensors();
+    let sensors_health = CollectorHealth::completed(
+        "sensors",
+        sensors_started,
+        interval_seconds,
+        sensors_error.is_none(),
+        sensors_error.as_deref(),
+    );
     let gpu_started = Instant::now();
     let gpu_devices = collect_gpu_metrics();
     let gpu_health = CollectorHealth::completed(
