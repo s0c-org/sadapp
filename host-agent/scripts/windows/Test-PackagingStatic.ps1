@@ -85,10 +85,10 @@ $trayShortcuts = $wix.SelectNodes('//w:File[@Id="HostAgentTrayExecutable"]/w:Sho
 $tray = $trayShortcuts | Where-Object { $_.GetAttribute('Directory') -eq 'SadappProgramMenuFolder' } | Select-Object -First 1
 $trayStartup = $trayShortcuts | Where-Object { $_.GetAttribute('Directory') -eq 'StartupFolder' } | Select-Object -First 1
 Assert-Static ($null -ne $tray -and $tray.GetAttribute('Directory') -eq 'SadappProgramMenuFolder' -and
-    -not $tray.HasAttribute('Arguments') -and $tray.GetAttribute('Icon') -eq 'SadappAgentIcon')
+    -not $tray.HasAttribute('Arguments') -and $tray.GetAttribute('Icon') -eq 'SadappAgentIcon') `
     'The MSI must expose the separate tray companion with a Start-menu icon.'
 Assert-Static ($null -ne $trayStartup -and -not $trayStartup.HasAttribute('Arguments') -and
-    $trayStartup.GetAttribute('Icon') -eq 'SadappAgentIcon')
+    $trayStartup.GetAttribute('Icon') -eq 'SadappAgentIcon') `
     'The MSI must start the tray companion at user sign-in alongside the auto-start agent service.'
 Assert-Static ($serviceConfig.GetAttribute('OnInstall') -eq 'yes' -and
     $serviceConfig.GetAttribute('OnReinstall') -eq 'yes') `
