@@ -17,6 +17,7 @@ ARG HOST_AGENT_PACKAGE_VERSION
 ARG RELEASE_COMPONENTS="host-agent local-network-collector"
 COPY host-agent/Cargo.toml host-agent/Cargo.lock ./
 COPY host-agent/.cargo/ .cargo/
+COPY host-agent/manifests/ manifests/
 COPY host-agent/src/ src/
 RUN mkdir -p /artifacts && if echo " ${RELEASE_COMPONENTS} " | grep -q ' host-agent '; then \
   SADAPP_AGENT_VERSION="${HOST_AGENT_PACKAGE_VERSION}" cargo build --locked --release --target armv7-unknown-linux-gnueabihf \
