@@ -34,7 +34,7 @@ The customer workspace uses a persistent, collapsible sidebar on desktop and a n
 
 Fleet maps automatically refresh two minutes after each completed fetch while the tab is visible; returning to a hidden tab refreshes immediately. Manual refresh remains available. The map stays visible during updates with a compact gold loading mascot; a failed refresh retains the previous snapshot and shows an error. **Map options**, **Map key** and **Browse** open in-map panels, including in fullscreen. Key and Browse scroll within the map instead of extending below it.
 
-Open **Settings → UI settings** to choose **Midnight cyan**, **Amber gold** or **Violet dusk**, standard or wide page width, LTR or RTL layout, and standard or larger text. Motion follows each device's accessibility setting unless you select **Reduce motion**, which also disables chart and notification-flow animations. Compact inventory rows and discovered-workload visibility share the account preferences used by Hardware and Software.
+Open **Settings → UI settings** to choose **Graphite night**, **Amber gold** or **Violet dusk**, standard or wide page width, LTR or RTL layout, and standard or larger text. Motion follows each device's accessibility setting unless you select **Reduce motion**, which also disables chart and notification-flow animations. Compact inventory rows and discovered-workload visibility share the account preferences used by Hardware and Software.
 
 **Amber gold** is the default for new browsers and for **Reset to defaults**. Existing
 saved color choices are preserved. The SadApp running-server identity is gold across
