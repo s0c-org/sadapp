@@ -14,7 +14,7 @@ ENV CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
 
 WORKDIR /build/host-agent
 ARG HOST_AGENT_PACKAGE_VERSION
-ARG RELEASE_COMPONENTS="host-agent local-network-collector"
+ARG RELEASE_COMPONENTS="host-agent local-network-collector monitoring-worker"
 COPY host-agent/Cargo.toml host-agent/Cargo.lock ./
 COPY host-agent/.cargo/ .cargo/
 COPY host-agent/manifests/ manifests/
@@ -31,6 +31,15 @@ COPY snmp-profile-engine/ /build/snmp-profile-engine/
 RUN if echo " ${RELEASE_COMPONENTS} " | grep -q ' local-network-collector '; then \
   cargo build --locked --release --target armv7-unknown-linux-gnueabihf \
   && cp target/armv7-unknown-linux-gnueabihf/release/sadapp-local-network-collector /artifacts/; fi
+
+WORKDIR /build/monitoring-worker
+COPY monitoring-worker/Cargo.toml monitoring-worker/Cargo.lock ./
+COPY monitoring-worker/.cargo/ .cargo/
+COPY monitoring-worker/src/ src/
+COPY snmp-profile-engine/ /build/snmp-profile-engine/
+RUN if echo " ${RELEASE_COMPONENTS} " | grep -q ' monitoring-worker '; then \
+  cargo build --locked --release --target armv7-unknown-linux-gnueabihf \
+  && cp target/armv7-unknown-linux-gnueabihf/release/sadapp-monitoring-worker /artifacts/; fi
 
 RUN for binary in /artifacts/*; do \
   if readelf --version-info "$binary" | grep -Eq 'Name: GLIBC_2\.(3[2-9]|[4-9][0-9])'; then \
