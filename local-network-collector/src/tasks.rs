@@ -52,7 +52,9 @@ use tokio::{
 
 use crate::{
     api::ApiClient,
-    collectors::{map_rest_json, parse_prometheus, MetricSample, MAX_RESPONSE_BYTES},
+    collectors::{
+        discover_rest_json, map_rest_json, parse_prometheus, MetricSample, MAX_RESPONSE_BYTES,
+    },
     discovery_protocols::discover_multicast,
     link_layer::{self, LinkLayerDiscovery},
     model::{Credentials, TaskLease, TaskResult, TaskResultStatus, TaskType},
@@ -600,6 +602,10 @@ async fn collect_rest(context: &TaskContext, task: &TaskLease) -> TaskOutcome {
         _ => return Err(TaskError::invalid("REST method must be GET or POST")),
     };
     let body = fetch_collection_body(context, task, method, true).await?;
+    if task.payload.get("previewFields").and_then(Value::as_bool) == Some(true) {
+        let fields = discover_rest_json(&body).map_err(TaskError::invalid)?;
+        return Ok(json_object(json!({ "restFields": fields })));
+    }
     let mappings = task
         .payload
         .get("mappings")

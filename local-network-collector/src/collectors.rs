@@ -7,6 +7,7 @@ pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SAMPLES: usize = 10_000;
 pub const MAX_LABELS: usize = 16;
 pub const MAX_MAPPINGS: usize = 256;
+const MAX_DISCOVERY_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricSample {
@@ -356,6 +357,65 @@ pub fn map_rest_json(body: &[u8], mappings: &[Value]) -> Result<Vec<MetricSample
         .collect()
 }
 
+pub fn discover_rest_json(body: &[u8]) -> Result<Vec<Value>> {
+    if body.len() > MAX_RESPONSE_BYTES {
+        bail!("REST response exceeds byte limit");
+    }
+    fn valid_path_component(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':'))
+    }
+    fn walk(value: &Value, prefix: Option<String>, depth: usize, fields: &mut Vec<Value>) {
+        if fields.len() >= MAX_MAPPINGS || depth > MAX_DISCOVERY_DEPTH {
+            return;
+        }
+        match value {
+            Value::Number(number) if number.as_f64().is_some_and(f64::is_finite) => {
+                if let Some(path) = prefix {
+                    fields.push(serde_json::json!({ "path": path, "kind": "number" }));
+                }
+            }
+            Value::Bool(_) => {
+                if let Some(path) = prefix {
+                    fields.push(serde_json::json!({ "path": path, "kind": "boolean" }));
+                }
+            }
+            Value::String(text) if text.len() <= 4_000 => {
+                if let Some(path) = prefix {
+                    fields.push(serde_json::json!({ "path": path, "kind": "string" }));
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().take(64).enumerate() {
+                    let path = prefix
+                        .as_ref()
+                        .map_or_else(|| index.to_string(), |parent| format!("{parent}.{index}"));
+                    walk(item, Some(path), depth + 1, fields);
+                }
+            }
+            Value::Object(items) => {
+                for (key, item) in items {
+                    if !valid_path_component(key) {
+                        continue;
+                    }
+                    let path = prefix
+                        .as_ref()
+                        .map_or_else(|| key.clone(), |parent| format!("{parent}.{key}"));
+                    walk(item, Some(path), depth + 1, fields);
+                }
+            }
+            _ => {}
+        }
+    }
+    let document: Value = serde_json::from_slice(body)?;
+    let mut fields = Vec::new();
+    walk(&document, None, 0, &mut fields);
+    Ok(fields)
+}
+
 fn required_text<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
     object
         .get(key)
@@ -581,6 +641,23 @@ mod tests {
         assert_eq!(samples[0].value, json!(42.0));
         assert_eq!(samples[0].value_type, "COUNTER");
         assert_eq!(samples[0].unit.as_deref(), Some("requests"));
+    }
+
+    #[test]
+    fn discovers_rest_scalar_paths_without_returning_values() {
+        let fields = discover_rest_json(
+            br#"{"healthy":true,"system":{"cpuPercent":24},"items":[{"uptime":10}],"unsafe.key":"ignored"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fields,
+            vec![
+                json!({"path":"healthy","kind":"boolean"}),
+                json!({"path":"items.0.uptime","kind":"number"}),
+                json!({"path":"system.cpuPercent","kind":"number"}),
+            ]
+        );
+        assert!(fields.iter().all(|field| field.get("value").is_none()));
     }
 
     #[test]
