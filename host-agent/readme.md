@@ -163,6 +163,10 @@ in `custom_checks`; per-probe status and timing also appear in `agent_health.col
 as `custom:<id>`. The heartbeat records the manifest trust mode and SHA-256 digest in
 `agent_health.custom_checks`.
 
+Process probes compare the executable basename, command basename and process comm
+name. Linux comm names are limited to 15 bytes, so the probe accepts that kernel
+truncation when matching a healthy `sadapp-host-agent` process.
+
 An administrator may replace the embedded probes with a local manifest:
 
 ```text

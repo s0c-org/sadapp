@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
@@ -16,7 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const BUILTIN_MANIFEST: &[u8] = include_bytes!("../manifests/custom-checks.json");
 const MAX_CHECKS: usize = 64;
@@ -188,6 +189,22 @@ pub struct CustomCheckRuntime {
     commands: HashMap<String, CommandDefinition>,
     state: Mutex<RuntimeState>,
     redactions: Vec<String>,
+}
+
+fn process_identifier_matches(value: &OsStr, expected: &str) -> bool {
+    let basename = Path::new(value)
+        .file_name()
+        .unwrap_or(value)
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let candidate = basename.strip_suffix(".exe").unwrap_or(&basename);
+    if candidate.contains(expected) {
+        return true;
+    }
+    // Linux /proc/<pid>/comm names are limited to 15 bytes. A long executable
+    // therefore appears truncated even though the process is healthy.
+    let truncated = expected.chars().take(15).collect::<String>();
+    candidate == truncated
 }
 
 impl CustomCheckRuntime {
@@ -479,18 +496,24 @@ impl CustomCheckRuntime {
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing(),
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .without_tasks(),
         );
         let expected = name.to_ascii_lowercase();
         let matches = system
             .processes()
             .values()
             .filter(|process| {
-                process
-                    .name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&expected)
+                process_identifier_matches(process.name(), &expected)
+                    || process
+                        .exe()
+                        .and_then(Path::file_name)
+                        .is_some_and(|candidate| process_identifier_matches(candidate, &expected))
+                    || process.cmd().first().is_some_and(|candidate| {
+                        process_identifier_matches(candidate.as_os_str(), &expected)
+                    })
             })
             .count();
         let status = if matches > 0 { "ok" } else { "critical" };
@@ -1408,6 +1431,27 @@ mod tests {
             std::process::id(),
             unix_timestamp()
         ))
+    }
+
+    #[test]
+    fn process_matching_accepts_full_paths_windows_suffixes_and_linux_comm_truncation() {
+        let expected = "sadapp-host-agent";
+        assert!(process_identifier_matches(
+            OsStr::new("/usr/bin/sadapp-host-agent"),
+            expected
+        ));
+        assert!(process_identifier_matches(
+            OsStr::new("sadapp-host-agent.exe"),
+            expected
+        ));
+        assert!(process_identifier_matches(
+            OsStr::new("sadapp-host-age"),
+            expected
+        ));
+        assert!(!process_identifier_matches(
+            OsStr::new("unrelated-agent"),
+            expected
+        ));
     }
 
     #[test]
