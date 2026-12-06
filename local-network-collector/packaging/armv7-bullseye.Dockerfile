@@ -34,7 +34,6 @@ RUN if echo " ${RELEASE_COMPONENTS} " | grep -q ' local-network-collector '; the
 
 WORKDIR /build/monitoring-worker
 COPY monitoring-worker/Cargo.toml monitoring-worker/Cargo.lock ./
-COPY monitoring-worker/.cargo/ .cargo/
 COPY monitoring-worker/src/ src/
 COPY snmp-profile-engine/ /build/snmp-profile-engine/
 RUN if echo " ${RELEASE_COMPONENTS} " | grep -q ' monitoring-worker '; then \

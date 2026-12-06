@@ -17,6 +17,13 @@ host-agent/dist/**
 !local-network-collector/src/**
 local-network-collector/target/**
 local-network-collector/dist/**
+!monitoring-worker/
+!monitoring-worker/Cargo.toml
+!monitoring-worker/Cargo.lock
+!monitoring-worker/src/
+!monitoring-worker/src/**
+monitoring-worker/target/**
+monitoring-worker/dist/**
 !snmp-profile-engine/
 !snmp-profile-engine/Cargo.toml
 !snmp-profile-engine/Cargo.lock
