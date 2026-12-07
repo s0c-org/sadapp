@@ -48,6 +48,10 @@ const DEFAULT_ENDPOINT: &str = "https://sadapp.org/api/v1/agent";
 const DEFAULT_QUEUE_PATH: &str = "/var/lib/sadapp-host-agent/telemetry-queue.json";
 #[cfg(not(windows))]
 const DEFAULT_UPDATE_STATE_PATH: &str = "/var/lib/sadapp-host-agent/update-state.json";
+#[cfg(not(windows))]
+const DEFAULT_UPDATER_PATH: &str = "/usr/libexec/sadapp-host-agent-updater";
+const MAX_HEARTBEAT_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_REMOTE_UPDATE_REQUEST_BYTES: usize = 2 * 1024;
 const DEFAULT_QUEUE_MAX_SAMPLES: usize = 200;
 const MAX_QUEUE_MAX_SAMPLES: usize = 10_000;
 const DEFAULT_MEDIUM_COLLECTOR_INTERVAL_SECONDS: u64 = 120;
@@ -201,6 +205,7 @@ struct ConfigurationHealth {
     interval_source: String,
     queue_source: String,
     update_channel_source: String,
+    remote_updates_enabled_source: String,
     platform: &'static str,
     execution_mode: &'static str,
     credential_storage: &'static str,
@@ -214,6 +219,16 @@ struct AgentUpdateHealth {
     state: String,
     verification_mode: String,
     rollback_result: Option<String>,
+    remote_update_supported: bool,
+    remote_update_enabled: bool,
+    remote_update_state: String,
+    remote_update_request_id: Option<String>,
+    remote_update_target_version: Option<String>,
+    remote_update_channel: Option<String>,
+    remote_update_message: Option<String>,
+    update_request_id: Option<String>,
+    update_request_state: Option<String>,
+    update_request_message: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -749,6 +764,98 @@ struct UpdateStatusPayload {
     update_state: String,
     verification_mode: String,
     rollback_result: Option<String>,
+    remote_update_supported: bool,
+    remote_update_enabled: bool,
+    remote_update_state: String,
+    remote_update_request_id: Option<String>,
+    remote_update_target_version: Option<String>,
+    remote_update_channel: Option<String>,
+    remote_update_message: Option<String>,
+    update_request_id: Option<String>,
+    update_request_state: Option<String>,
+    update_request_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoteUpdateRequest {
+    request_id: String,
+    target_version: String,
+    channel: String,
+    package_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PersistedRemoteUpdateRequest {
+    schema_version: u8,
+    request_id: String,
+    target_version: String,
+    channel: String,
+    package_sha256: String,
+}
+
+impl From<&RemoteUpdateRequest> for PersistedRemoteUpdateRequest {
+    fn from(request: &RemoteUpdateRequest) -> Self {
+        Self {
+            schema_version: 1,
+            request_id: request.request_id.clone(),
+            target_version: request.target_version.clone(),
+            channel: request.channel.clone(),
+            package_sha256: request.package_sha256.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct RemoteUpdateState {
+    state: String,
+    request_id: Option<String>,
+    target_version: Option<String>,
+    channel: Option<String>,
+    message: Option<String>,
+    received_at: u64,
+}
+
+#[derive(Clone)]
+struct RemoteUpdatePolicy {
+    supported: bool,
+    enabled: bool,
+    configured_channel: String,
+    request_path: PathBuf,
+    state_path: PathBuf,
+    updater_status_path: PathBuf,
+}
+
+impl RemoteUpdatePolicy {
+    fn from_update_state_path(path: &Path, configured_channel: String, enabled: bool) -> Self {
+        let state_dir = path
+            .parent()
+            .unwrap_or_else(|| Path::new("/var/lib/sadapp-host-agent"));
+        Self {
+            #[cfg(target_os = "linux")]
+            supported: Path::new(DEFAULT_UPDATER_PATH).is_file(),
+            #[cfg(not(target_os = "linux"))]
+            supported: false,
+            enabled,
+            configured_channel,
+            request_path: state_dir.join("update-request.json"),
+            state_path: state_dir.join("remote-update-state.json"),
+            updater_status_path: state_dir.join("update-status.json"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct RemoteUpdateTelemetry {
+    supported: bool,
+    enabled: bool,
+    state: String,
+    request_id: Option<String>,
+    target_version: Option<String>,
+    channel: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -884,6 +991,267 @@ fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
         }
     }
     std::cmp::Ordering::Equal
+}
+
+fn valid_remote_update_version(value: &str) -> bool {
+    (1..=80).contains(&value.len())
+        && value.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".+:-~".contains(&byte))
+}
+
+fn valid_remote_update_request_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".:_-".contains(&byte))
+}
+
+fn valid_remote_update_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn parse_heartbeat_update_request(
+    response_body: &[u8],
+) -> Result<Option<RemoteUpdateRequest>, String> {
+    let Ok(response) = serde_json::from_slice::<Value>(response_body) else {
+        return Ok(None);
+    };
+    let Some(value) = response
+        .as_object()
+        .and_then(|object| object.get("updateRequest"))
+    else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let request: RemoteUpdateRequest = serde_json::from_value(value.clone())
+        .map_err(|_| String::from("Update request has an invalid or unsupported structure"))?;
+    if !valid_remote_update_request_id(&request.request_id) {
+        return Err(String::from(
+            "Update request ID is outside the accepted bounds",
+        ));
+    }
+    if !valid_remote_update_version(&request.target_version) {
+        return Err(String::from(
+            "Update target version is outside the accepted bounds",
+        ));
+    }
+    if !matches!(request.channel.as_str(), "stable" | "canary") {
+        return Err(String::from("Update channel is not supported"));
+    }
+    if !valid_remote_update_sha256(&request.package_sha256) {
+        return Err(String::from(
+            "Update package SHA-256 is outside the accepted format",
+        ));
+    }
+    Ok(Some(request))
+}
+
+fn persist_remote_update_state(policy: &RemoteUpdatePolicy, state: &RemoteUpdateState) {
+    let Ok(encoded) = serde_json::to_vec(state) else {
+        return;
+    };
+    if let Some(parent) = policy.state_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let _ = persist_private_json(&policy.state_path, &encoded);
+}
+
+fn reject_remote_update(policy: &RemoteUpdatePolicy, message: &str) {
+    persist_remote_update_state(
+        policy,
+        &RemoteUpdateState {
+            state: String::from("rejected"),
+            request_id: None,
+            target_version: None,
+            channel: None,
+            message: Some(message.to_string()),
+            received_at: unix_timestamp(),
+        },
+    );
+}
+
+fn initialize_remote_updates(policy: &RemoteUpdatePolicy) {
+    if !policy.supported {
+        let _ = fs::remove_file(&policy.request_path);
+        persist_remote_update_state(
+            policy,
+            &RemoteUpdateState {
+                state: String::from("unsupported"),
+                request_id: None,
+                target_version: None,
+                channel: None,
+                message: Some(String::from(
+                    "Signed package updater is unsupported or not installed",
+                )),
+                received_at: unix_timestamp(),
+            },
+        );
+    } else if !policy.enabled {
+        let _ = fs::remove_file(&policy.request_path);
+        persist_remote_update_state(
+            policy,
+            &RemoteUpdateState {
+                state: String::from("disabled"),
+                request_id: None,
+                target_version: None,
+                channel: None,
+                message: Some(String::from(
+                    "Remote package updates are disabled by local configuration",
+                )),
+                received_at: unix_timestamp(),
+            },
+        );
+    } else if !policy.state_path.exists() {
+        persist_remote_update_state(
+            policy,
+            &RemoteUpdateState {
+                state: String::from("idle"),
+                request_id: None,
+                target_version: None,
+                channel: None,
+                message: None,
+                received_at: unix_timestamp(),
+            },
+        );
+    }
+}
+
+fn handle_heartbeat_update_request(policy: &RemoteUpdatePolicy, response_body: &[u8]) {
+    let request = match parse_heartbeat_update_request(response_body) {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(message) => {
+            reject_remote_update(policy, &message);
+            return;
+        }
+    };
+
+    if !policy.supported {
+        reject_remote_update(
+            policy,
+            "Signed package updater is unsupported or not installed",
+        );
+        return;
+    }
+    if !policy.enabled {
+        reject_remote_update(
+            policy,
+            "Remote package updates are disabled by local configuration",
+        );
+        return;
+    }
+    if request.channel != policy.configured_channel {
+        reject_remote_update(
+            policy,
+            "Requested package channel differs from local configuration",
+        );
+        return;
+    }
+    if bounded_json_file(&policy.state_path, MAX_REMOTE_UPDATE_REQUEST_BYTES as u64)
+        .and_then(|value| serde_json::from_value::<RemoteUpdateState>(value).ok())
+        .is_some_and(|state| state.request_id.as_deref() == Some(request.request_id.as_str()))
+    {
+        return;
+    }
+
+    let persisted = PersistedRemoteUpdateRequest::from(&request);
+    let Ok(encoded) = serde_json::to_vec(&persisted) else {
+        reject_remote_update(policy, "Unable to encode update request");
+        return;
+    };
+    if encoded.len() > MAX_REMOTE_UPDATE_REQUEST_BYTES {
+        reject_remote_update(policy, "Update request exceeds the accepted size");
+        return;
+    }
+    if let Some(parent) = policy.request_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            reject_remote_update(policy, "Unable to access the update request directory");
+            return;
+        }
+    }
+    if persist_private_json(&policy.request_path, &encoded).is_err() {
+        reject_remote_update(policy, "Unable to persist the update request");
+        return;
+    }
+    persist_remote_update_state(
+        policy,
+        &RemoteUpdateState {
+            state: String::from("queued"),
+            request_id: Some(request.request_id),
+            target_version: Some(request.target_version),
+            channel: Some(request.channel),
+            message: Some(String::from(
+                "Exact version request queued for the signed package updater",
+            )),
+            received_at: unix_timestamp(),
+        },
+    );
+}
+
+fn bounded_json_file(path: &Path, maximum_bytes: u64) -> Option<Value> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > maximum_bytes {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn remote_update_telemetry(policy: &RemoteUpdatePolicy) -> RemoteUpdateTelemetry {
+    let default_state = if !policy.supported {
+        "unsupported"
+    } else if !policy.enabled {
+        "disabled"
+    } else {
+        "idle"
+    };
+    let state = bounded_json_file(&policy.state_path, MAX_REMOTE_UPDATE_REQUEST_BYTES as u64)
+        .and_then(|value| serde_json::from_value::<RemoteUpdateState>(value).ok());
+
+    let mut telemetry = RemoteUpdateTelemetry {
+        supported: policy.supported,
+        enabled: policy.enabled,
+        state: state
+            .as_ref()
+            .map(|state| state.state.clone())
+            .unwrap_or_else(|| default_state.to_string()),
+        request_id: state.as_ref().and_then(|state| state.request_id.clone()),
+        target_version: state
+            .as_ref()
+            .and_then(|state| state.target_version.clone()),
+        channel: state.as_ref().and_then(|state| state.channel.clone()),
+        message: state.as_ref().and_then(|state| state.message.clone()),
+    };
+
+    if let Some(updater) = bounded_json_file(
+        &policy.updater_status_path,
+        MAX_REMOTE_UPDATE_REQUEST_BYTES as u64,
+    ) {
+        let request_id = updater.get("requestId").and_then(Value::as_str);
+        if request_id.is_some() && request_id == telemetry.request_id.as_deref() {
+            telemetry.state = updater
+                .get("state")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .filter(|state| matches!(state.as_str(), "running" | "succeeded" | "failed"))
+                .unwrap_or(telemetry.state);
+            telemetry.message = updater
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| message.len() <= 512)
+                .map(str::to_string)
+                .or(telemetry.message);
+        }
+    }
+    telemetry
 }
 
 #[derive(Serialize)]
@@ -1212,6 +1580,15 @@ fn run_agent(
     };
     let update_channel = env::var("API_UPDATE_CHANNEL")
         .unwrap_or_else(|_| String::from(if cfg!(windows) { "prototype" } else { "stable" }));
+    let remote_updates_enabled = parse_bool_env("API_REMOTE_UPDATES_ENABLED").unwrap_or(false);
+    let remote_update_policy = RemoteUpdatePolicy::from_update_state_path(
+        &update_state_path,
+        update_channel.clone(),
+        remote_updates_enabled && cfg!(target_os = "linux"),
+    );
+    if !no_send {
+        initialize_remote_updates(&remote_update_policy);
+    }
     let desired_version = env::var("API_DESIRED_AGENT_VERSION")
         .ok()
         .filter(|value| !value.trim().is_empty());
@@ -1262,6 +1639,11 @@ fn run_agent(
             String::from("environment")
         } else {
             String::from("default")
+        },
+        remote_updates_enabled_source: if env::var("API_REMOTE_UPDATES_ENABLED").is_ok() {
+            String::from("environment")
+        } else {
+            String::from("default_disabled")
         },
         platform: env::consts::OS,
         execution_mode: if windows_configuration.is_some() {
@@ -1364,6 +1746,7 @@ fn run_agent(
         snapshots.slow = Some(collect_slow_snapshot(
             &static_inventory.host_name,
             &update_lifecycle,
+            &remote_update_policy,
             slow_interval_seconds,
         ));
         #[cfg(not(windows))]
@@ -1461,6 +1844,7 @@ fn run_agent(
             spawn_slow_collector(
                 static_inventory.host_name.clone(),
                 update_lifecycle.clone(),
+                remote_update_policy.clone(),
                 Arc::clone(&collector_snapshots),
                 Arc::clone(&slow_in_flight),
                 slow_interval_seconds,
@@ -1506,6 +1890,7 @@ fn run_agent(
             &delivery_health,
             &configuration_health,
             &update_lifecycle,
+            &remote_update_policy,
             interval.as_secs(),
             #[cfg(not(windows))]
             snapshots.custom.as_ref(),
@@ -1530,7 +1915,8 @@ fn run_agent(
 
             let payload = serde_json::to_value(&status)?;
             match send_status(&endpoint, &auth, &payload, configured_log_level) {
-                Ok(_) => {
+                Ok(response_body) => {
+                    handle_heartbeat_update_request(&remote_update_policy, &response_body);
                     delivery_health.record_success(unix_timestamp());
                     render_status_screen(
                         if registration_once {
@@ -1612,20 +1998,27 @@ fn run_agent(
                             .as_ref()
                             .filter(|update| update.timestamp > last_updates_sent_at)
                         {
-                            if let Err(err) = send_update_status(
+                            match send_update_status(
                                 &endpoint,
                                 &auth,
                                 &status.host_name,
                                 update_status,
                                 configured_log_level,
                             ) {
-                                log_message(
-                                    configured_log_level,
-                                    LogLevel::Warn,
-                                    &format!("Failed to send update status: {}", err),
-                                );
-                            } else {
-                                last_updates_sent_at = update_status.timestamp;
+                                Ok(response_body) => {
+                                    handle_heartbeat_update_request(
+                                        &remote_update_policy,
+                                        &response_body,
+                                    );
+                                    last_updates_sent_at = update_status.timestamp;
+                                }
+                                Err(err) => {
+                                    log_message(
+                                        configured_log_level,
+                                        LogLevel::Warn,
+                                        &format!("Failed to send update status: {}", err),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1635,7 +2028,11 @@ fn run_agent(
                         .filter(|_| !shutdown_requested.load(Ordering::Acquire))
                     {
                         match send_status(&endpoint, &auth, &queued.payload, configured_log_level) {
-                            Ok(_) => {
+                            Ok(response_body) => {
+                                handle_heartbeat_update_request(
+                                    &remote_update_policy,
+                                    &response_body,
+                                );
                                 delivery_health.record_success(unix_timestamp());
                                 telemetry_queue.record_success(&queued.id)?;
                                 log_message(
@@ -2611,6 +3008,7 @@ fn collect_medium_snapshot(interval_seconds: u64) -> MediumCollectorSnapshot {
 fn spawn_slow_collector(
     host_name: String,
     update_lifecycle: UpdateLifecycleState,
+    remote_update_policy: RemoteUpdatePolicy,
     snapshots: Arc<Mutex<CollectorSnapshots>>,
     in_flight: Arc<AtomicBool>,
     interval_seconds: u64,
@@ -2619,7 +3017,12 @@ fn spawn_slow_collector(
         return;
     }
     thread::spawn(move || {
-        let snapshot = collect_slow_snapshot(&host_name, &update_lifecycle, interval_seconds);
+        let snapshot = collect_slow_snapshot(
+            &host_name,
+            &update_lifecycle,
+            &remote_update_policy,
+            interval_seconds,
+        );
         snapshots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2651,6 +3054,7 @@ fn spawn_custom_checks_collector(
 fn collect_slow_snapshot(
     host_name: &str,
     update_lifecycle: &UpdateLifecycleState,
+    remote_update_policy: &RemoteUpdatePolicy,
     interval_seconds: u64,
 ) -> SlowCollectorSnapshot {
     let now = unix_timestamp();
@@ -2680,7 +3084,7 @@ fn collect_slow_snapshot(
     let packages_started = Instant::now();
     #[cfg(not(windows))]
     let (update_status, packages_error) = (
-        collect_update_status(now, host_name, update_lifecycle),
+        collect_update_status(now, host_name, update_lifecycle, remote_update_policy),
         None::<String>,
     );
     #[cfg(windows)]
@@ -2786,6 +3190,7 @@ fn gather_status(
     delivery_health: &DeliveryHealth,
     configuration_health: &ConfigurationHealth,
     update_lifecycle: &UpdateLifecycleState,
+    remote_update_policy: &RemoteUpdatePolicy,
     interval_seconds: u64,
     #[cfg(not(windows))] custom: Option<&custom_checks::CustomChecksSnapshot>,
     #[cfg(not(windows))] custom_checks_runtime: &custom_checks::CustomCheckRuntime,
@@ -2844,6 +3249,14 @@ fn gather_status(
         }));
     }
 
+    let remote_update = remote_update_telemetry(remote_update_policy);
+    let update_request_state = Some(match remote_update.state.as_str() {
+        "queued" => String::from("ACCEPTED"),
+        "running" => String::from("RUNNING"),
+        "succeeded" => String::from("SUCCEEDED"),
+        "failed" => String::from("FAILED"),
+        other => other.to_ascii_uppercase(),
+    });
     ServerStatus {
         timestamp,
         host_name: static_inventory.host_name.clone(),
@@ -2934,6 +3347,16 @@ fn gather_status(
                 state: update_lifecycle.state.clone(),
                 verification_mode: update_lifecycle.verification_mode.clone(),
                 rollback_result: update_lifecycle.rollback_result.clone(),
+                remote_update_supported: remote_update.supported,
+                remote_update_enabled: remote_update.enabled,
+                remote_update_state: remote_update.state.clone(),
+                remote_update_request_id: remote_update.request_id.clone(),
+                remote_update_target_version: remote_update.target_version.clone(),
+                remote_update_channel: remote_update.channel.clone(),
+                remote_update_message: remote_update.message.clone(),
+                update_request_id: remote_update.request_id,
+                update_request_state,
+                update_request_message: remote_update.message,
             },
             #[cfg(not(windows))]
             custom_checks: custom_checks_runtime.health(custom),
@@ -3515,6 +3938,172 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    fn remote_update_test_policy(name: &str, supported: bool, enabled: bool) -> RemoteUpdatePolicy {
+        let root = PathBuf::from("target")
+            .join("remote-update-tests")
+            .join(format!("{}-{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        RemoteUpdatePolicy {
+            supported,
+            enabled,
+            configured_channel: String::from("stable"),
+            request_path: root.join("update-request.json"),
+            state_path: root.join("remote-update-state.json"),
+            updater_status_path: root.join("update-status.json"),
+        }
+    }
+
+    #[test]
+    fn remote_update_request_accepts_only_exact_safe_fields() {
+        let response = br#"{
+            "success": true,
+            "updateRequest": {
+                "requestId": "req-123",
+                "targetVersion": "0.2.23-1",
+                "channel": "stable",
+                "packageSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+        }"#;
+        let request = parse_heartbeat_update_request(response).unwrap().unwrap();
+        assert_eq!(request.request_id, "req-123");
+        assert_eq!(request.target_version, "0.2.23-1");
+        assert_eq!(request.channel, "stable");
+        assert_eq!(
+            request.package_sha256,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+    }
+
+    #[test]
+    fn remote_update_request_rejects_control_plane_execution_fields() {
+        for field in ["url", "script", "command"] {
+            let mut response = json!({
+                "updateRequest": {
+                    "requestId": "req-123",
+                    "targetVersion": "0.2.23-1",
+                    "channel": "stable",
+                    "packageSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+            });
+            response["updateRequest"][field] = json!("https://example.invalid/evil");
+            assert!(
+                parse_heartbeat_update_request(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "unexpectedly accepted {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_update_request_requires_lowercase_bounded_sha256() {
+        for digest in [
+            "",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        ] {
+            let response = json!({
+                "updateRequest": {
+                    "requestId": "req-123",
+                    "targetVersion": "0.2.23-1",
+                    "channel": "stable",
+                    "packageSha256": digest
+                }
+            });
+            assert!(
+                parse_heartbeat_update_request(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "unexpectedly accepted {digest}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_update_request_is_bounded_and_remains_disabled_without_opt_in() {
+        let policy = remote_update_test_policy("disabled", true, false);
+        let response = br#"{
+            "updateRequest": {
+                "requestId": "req-disabled",
+                "targetVersion": "0.2.23-1",
+                "channel": "stable",
+                "packageSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+        }"#;
+
+        handle_heartbeat_update_request(&policy, response);
+        assert!(!policy.request_path.exists());
+        let state: RemoteUpdateState =
+            serde_json::from_slice(&fs::read(&policy.state_path).unwrap()).unwrap();
+        assert_eq!(state.state, "rejected");
+        assert_eq!(
+            state.message.as_deref(),
+            Some("Remote package updates are disabled by local configuration")
+        );
+    }
+
+    #[test]
+    fn enabled_remote_update_writes_only_bounded_request_fields() {
+        let policy = remote_update_test_policy("enabled", true, true);
+        let response = br#"{
+            "updateRequest": {
+                "requestId": "req-enabled",
+                "targetVersion": "0.2.23-1",
+                "channel": "stable",
+                "packageSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+        }"#;
+
+        handle_heartbeat_update_request(&policy, response);
+        let encoded = fs::read(&policy.request_path).unwrap();
+        assert!(encoded.len() <= MAX_REMOTE_UPDATE_REQUEST_BYTES);
+        let request: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(request.as_object().unwrap().len(), 5);
+        assert_eq!(request["schemaVersion"], 1);
+        assert_eq!(request["requestId"], "req-enabled");
+        assert_eq!(request["targetVersion"], "0.2.23-1");
+        assert_eq!(request["channel"], "stable");
+        assert_eq!(
+            request["packageSha256"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert!(request.get("url").is_none());
+        assert!(request.get("script").is_none());
+        assert!(request.get("command").is_none());
+    }
+
+    #[test]
+    fn remote_update_telemetry_reports_updater_result_for_the_received_request() {
+        let policy = remote_update_test_policy("telemetry", true, true);
+        persist_remote_update_state(
+            &policy,
+            &RemoteUpdateState {
+                state: String::from("queued"),
+                request_id: Some(String::from("req-result")),
+                target_version: Some(String::from("0.2.23-1")),
+                channel: Some(String::from("stable")),
+                message: None,
+                received_at: 1,
+            },
+        );
+        fs::write(
+            &policy.updater_status_path,
+            serde_json::to_vec(&json!({
+                "state": "SUCCEEDED",
+                "requestId": "req-result",
+                "targetVersion": "0.2.23-1",
+                "channel": "stable",
+                "message": "Package manager verified and installed the signed package"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let telemetry = remote_update_telemetry(&policy);
+        assert!(telemetry.supported);
+        assert!(telemetry.enabled);
+        assert_eq!(telemetry.state, "succeeded");
+        assert_eq!(telemetry.request_id.as_deref(), Some("req-result"));
+    }
+
     #[test]
     fn outbound_http_client_reuses_connections_without_retaining_authentication() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3678,6 +4267,7 @@ mod tests {
             interval_source: "protected_config".into(),
             queue_source: "default".into(),
             update_channel_source: "default".into(),
+            remote_updates_enabled_source: "default_disabled".into(),
             platform: "windows",
             execution_mode: "windows_service",
             credential_storage: "machine_dpapi_with_windows_acl",
@@ -3718,6 +4308,14 @@ mod tests {
             &DeliveryHealth::new(unix_timestamp()),
             &config,
             &update,
+            &RemoteUpdatePolicy {
+                supported: false,
+                enabled: false,
+                configured_channel: String::from("prototype"),
+                request_path: PathBuf::from("target/test-unsupported-update-request.json"),
+                state_path: PathBuf::from("target/test-unsupported-update-state.json"),
+                updater_status_path: PathBuf::from("target/test-unsupported-updater-status.json"),
+            },
             30,
         );
         let value = serde_json::to_value(status).unwrap();
@@ -4647,11 +5245,13 @@ fn collect_update_status(
     now_ts: u64,
     host_name: &str,
     lifecycle: &UpdateLifecycleState,
+    policy: &RemoteUpdatePolicy,
 ) -> Option<UpdateStatusPayload> {
     if !cfg!(target_os = "linux") {
         return None;
     }
     let package_manager = detect_package_manager()?;
+    let remote = remote_update_telemetry(policy);
     let (pending_updates, pending_security_updates, sample_packages) =
         match package_manager.as_str() {
             "apt" => collect_apt_updates(),
@@ -4670,6 +5270,15 @@ fn collect_update_status(
             "state": lifecycle.state,
             "verification_mode": lifecycle.verification_mode,
             "rollback_result": lifecycle.rollback_result,
+        },
+        "remote_update": {
+            "supported": remote.supported,
+            "enabled": remote.enabled,
+            "state": remote.state.clone(),
+            "request_id": remote.request_id.clone(),
+            "target_version": remote.target_version.clone(),
+            "channel": remote.channel.clone(),
+            "message": remote.message.clone(),
         }
     });
 
@@ -4691,6 +5300,22 @@ fn collect_update_status(
         update_state: lifecycle.state.clone(),
         verification_mode: lifecycle.verification_mode.clone(),
         rollback_result: lifecycle.rollback_result.clone(),
+        remote_update_supported: remote.supported,
+        remote_update_enabled: remote.enabled,
+        remote_update_state: remote.state.clone(),
+        remote_update_request_id: remote.request_id.clone(),
+        remote_update_target_version: remote.target_version.clone(),
+        remote_update_channel: remote.channel.clone(),
+        remote_update_message: remote.message.clone(),
+        update_request_id: remote.request_id,
+        update_request_state: Some(match remote.state.as_str() {
+            "queued" => String::from("ACCEPTED"),
+            "running" => String::from("RUNNING"),
+            "succeeded" => String::from("SUCCEEDED"),
+            "failed" => String::from("FAILED"),
+            other => other.to_ascii_uppercase(),
+        }),
+        update_request_message: remote.message,
     })
 }
 
@@ -4921,7 +5546,7 @@ fn send_status(
     auth: &AuthConfig,
     status: &Value,
     configured_log_level: LogLevel,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let client = outbound_http_client()?;
     let response = auth
         .apply(client.post(endpoint))
@@ -4930,8 +5555,15 @@ fn send_status(
         .map_err(reqwest::Error::without_url)?;
 
     if response.status().is_success() {
+        let mut body = Vec::new();
+        response
+            .take((MAX_HEARTBEAT_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut body)?;
+        if body.len() > MAX_HEARTBEAT_RESPONSE_BYTES {
+            return Err("Heartbeat response exceeded the accepted size".into());
+        }
         log_message(configured_log_level, LogLevel::Debug, "Heartbeat accepted");
-        Ok(())
+        Ok(body)
     } else {
         let status = response.status();
         Err(format!("API request failed: {status}").into())
@@ -5052,7 +5684,7 @@ fn send_update_status(
     _host_name: &str,
     update_status: &UpdateStatusPayload,
     configured_log_level: LogLevel,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let updates_endpoint = updates_endpoint_from(endpoint);
 
     let client = outbound_http_client()?;
@@ -5062,12 +5694,19 @@ fn send_update_status(
         .send()
         .map_err(reqwest::Error::without_url)?;
     if response.status().is_success() {
+        let mut body = Vec::new();
+        response
+            .take((MAX_HEARTBEAT_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut body)?;
+        if body.len() > MAX_HEARTBEAT_RESPONSE_BYTES {
+            return Err("Update status response exceeded the accepted size".into());
+        }
         log_message(
             configured_log_level,
             LogLevel::Debug,
             "Update status successfully sent",
         );
-        Ok(())
+        Ok(body)
     } else {
         let status = response.status();
         Err(format!("Update status request failed: {status}").into())

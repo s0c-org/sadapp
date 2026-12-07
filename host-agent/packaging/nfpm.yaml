@@ -10,6 +10,13 @@ description: SadApp host monitoring agent
 vendor: SadApp
 homepage: https://sadapp.org
 license: Apache-2.0
+overrides:
+  deb:
+    depends:
+      - gpg
+  rpm:
+    depends:
+      - gnupg2
 scripts:
   postinstall: packaging/postinstall.sh
   preremove: packaging/preremove.sh
@@ -21,6 +28,18 @@ contents:
       mode: 0755
   - src: packaging/sadapp-host-agent.service
     dst: /usr/lib/systemd/system/sadapp-host-agent.service
+    file_info:
+      mode: 0644
+  - src: packaging/sadapp-host-agent-updater.sh
+    dst: /usr/libexec/sadapp-host-agent-updater
+    file_info:
+      mode: 0755
+  - src: packaging/sadapp-host-agent-updater.service
+    dst: /usr/lib/systemd/system/sadapp-host-agent-updater.service
+    file_info:
+      mode: 0644
+  - src: packaging/sadapp-host-agent-updater.timer
+    dst: /usr/lib/systemd/system/sadapp-host-agent-updater.timer
     file_info:
       mode: 0644
   - src: packaging/sadapp-host-agent.env

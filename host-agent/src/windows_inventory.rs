@@ -237,6 +237,20 @@ fn updates_payload(
         update_state: lifecycle.state.clone(),
         verification_mode: lifecycle.verification_mode.clone(),
         rollback_result: lifecycle.rollback_result.clone(),
+        remote_update_supported: false,
+        remote_update_enabled: false,
+        remote_update_state: String::from("unsupported"),
+        remote_update_request_id: None,
+        remote_update_target_version: None,
+        remote_update_channel: None,
+        remote_update_message: Some(String::from(
+            "Remote package update execution is not supported on Windows",
+        )),
+        update_request_id: None,
+        update_request_state: Some(String::from("UNSUPPORTED")),
+        update_request_message: Some(String::from(
+            "Remote package update execution is not supported on Windows",
+        )),
     })
 }
 

@@ -7,6 +7,7 @@ readonly EXPECTED_SIGNING_KEY_FINGERPRINT="D1B7FC190D023F05C27C8AF3267463E5D478C
 readonly CONFIG_FILE="/etc/default/sadapp-local-network-collector"
 channel="stable"
 enrollment_token=""
+remote_updates="prompt"
 
 fail() {
   printf 'ERROR: %s\n' "$1" >&2
@@ -26,6 +27,14 @@ while [[ $# -gt 0 ]]; do
       enrollment_token="$2"
       shift 2
       ;;
+    --enable-remote-updates)
+      remote_updates="true"
+      shift
+      ;;
+    --disable-remote-updates)
+      remote_updates="false"
+      shift
+      ;;
     *) fail "Unknown option: $1" ;;
   esac
 done
@@ -41,6 +50,20 @@ if [[ -z "$enrollment_token" ]]; then
 fi
 [[ -n "$enrollment_token" ]] || fail 'Enrollment token cannot be empty.'
 [[ "$enrollment_token" =~ ^[A-Za-z0-9._~-]+$ ]] || fail 'Enrollment token contains unsupported characters.'
+
+if [[ "$remote_updates" == prompt ]]; then
+  if [[ -r /dev/tty ]]; then
+    printf 'Allow locally verified signed remote package updates for this Collector? [y/N]: ' >/dev/tty
+    IFS= read -r consent </dev/tty || consent=''
+    case "$consent" in
+      y|Y|yes|YES|Yes) remote_updates=true ;;
+      *) remote_updates=false ;;
+    esac
+  else
+    remote_updates=false
+    printf 'Remote package updates disabled (no terminal for explicit opt-in).\\n'
+  fi
+fi
 
 for command_name in curl gpg awk systemctl; do
   command -v "$command_name" >/dev/null 2>&1 || fail "$command_name is required. Install it and rerun this command."
@@ -96,7 +119,13 @@ if grep -q '^PACKAGE_CHANNEL=' "$CONFIG_FILE"; then
 else
   printf '\nPACKAGE_CHANNEL=%s\n' "$channel" >> "$CONFIG_FILE"
 fi
+if grep -q '^REMOTE_UPDATES_ENABLED=' "$CONFIG_FILE"; then
+  sed -i "s|^REMOTE_UPDATES_ENABLED=.*|REMOTE_UPDATES_ENABLED=$remote_updates|" "$CONFIG_FILE"
+else
+  printf '\nREMOTE_UPDATES_ENABLED=%s\n' "$remote_updates" >> "$CONFIG_FILE"
+fi
 
 systemctl daemon-reload
 systemctl enable --now sadapp-local-network-collector.service
 printf 'Local Network Collector installed and started on the %s channel.\n' "$channel"
+printf 'Signed remote package updates: %s.\n' "$remote_updates"

@@ -339,6 +339,7 @@ pub struct TaskContext {
     pub command_executor: Arc<dyn CommandExecutor>,
     pub discovery_probe_limit: usize,
     pub package_channel: String,
+    pub remote_updates_enabled: bool,
     pub upgrade_supported: bool,
 }
 
@@ -462,7 +463,7 @@ fn rotate_credential(context: &TaskContext, task: &TaskLease) -> TaskOutcome {
 }
 
 fn queue_upgrade(context: &TaskContext, task: &TaskLease) -> TaskOutcome {
-    if !context.upgrade_supported {
+    if !context.remote_updates_enabled || !context.upgrade_supported {
         return Err(TaskError::unsupported(
             "UPGRADE_UNAVAILABLE",
             "signed package updater is not installed for this collector runtime",
@@ -478,6 +479,30 @@ fn queue_upgrade(context: &TaskContext, task: &TaskLease) -> TaskOutcome {
         .get("channel")
         .and_then(Value::as_str)
         .ok_or_else(|| TaskError::invalid("channel is required"))?;
+    let target_collector_id = task
+        .payload
+        .get("targetCollectorId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| TaskError::invalid("targetCollectorId is required"))?;
+    if target_collector_id != context.credentials.collector_id {
+        return Err(TaskError::policy(
+            "upgrade task is bound to a different collector",
+        ));
+    }
+    let package_sha256 = task
+        .payload
+        .get("packageSha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| TaskError::invalid("packageSha256 is required"))?;
+    if package_sha256.len() != 64
+        || !package_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(TaskError::invalid(
+            "packageSha256 is outside the accepted bounds",
+        ));
+    }
     if !(1..=80).contains(&target_version.len())
         || !target_version
             .bytes()
@@ -497,6 +522,7 @@ fn queue_upgrade(context: &TaskContext, task: &TaskLease) -> TaskOutcome {
         "taskId": task.id,
         "targetVersion": target_version,
         "channel": channel,
+        "packageSha256": package_sha256,
         "requestedAt": chrono::Utc::now().to_rfc3339()
     });
     crate::credentials::atomic_write(
@@ -3922,6 +3948,7 @@ mod tests {
             command_executor: executor,
             discovery_probe_limit: crate::config::MAX_PROBE_CONCURRENCY,
             package_channel: "stable".into(),
+            remote_updates_enabled: true,
             upgrade_supported: true,
         }
     }
@@ -3968,21 +3995,60 @@ mod tests {
     async fn upgrade_only_queues_the_configured_signed_package_channel() {
         let directory = tempfile::tempdir().unwrap();
         let context = test_context(directory.path(), Arc::new(TokioCommandExecutor));
-        let task = |channel: &str| TaskLease {
+        let task = |channel: &str| {
+            TaskLease {
             id: "upgrade-1".into(),
             task_type: TaskType::Upgrade,
             lease_token: "lease-token".into(),
-            payload: json!({"targetVersion": "0.1.19-1", "channel": channel})
+            payload: json!({"targetVersion": "0.1.19-1", "channel": channel, "targetCollectorId": "collector-1"})
                 .as_object()
                 .cloned()
+                .map(|mut object| {
+                    object.insert("packageSha256".into(), json!("a".repeat(64)));
+                    object
+                })
                 .unwrap(),
             secrets: HashMap::new(),
+        }
         };
 
         let rejected = execute(&context, task("canary")).await;
         assert!(matches!(rejected.status, TaskResultStatus::Failed));
         assert_eq!(
             rejected.error_code.as_deref(),
+            Some("TARGET_POLICY_REJECTED")
+        );
+
+        let disabled = execute(
+            &TaskContext {
+                remote_updates_enabled: false,
+                ..context.clone()
+            },
+            task("stable"),
+        )
+        .await;
+        assert!(matches!(disabled.status, TaskResultStatus::Failed));
+        assert_eq!(disabled.error_code.as_deref(), Some("UPGRADE_UNAVAILABLE"));
+
+        let wrong_collector = execute(
+            &context,
+            TaskLease {
+                payload: json!({
+                    "targetVersion": "0.1.19-1",
+                    "channel": "stable",
+                    "targetCollectorId": "collector-2",
+                    "packageSha256": "a".repeat(64)
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+                ..task("stable")
+            },
+        )
+        .await;
+        assert!(matches!(wrong_collector.status, TaskResultStatus::Failed));
+        assert_eq!(
+            wrong_collector.error_code.as_deref(),
             Some("TARGET_POLICY_REJECTED")
         );
 
@@ -3994,6 +4060,7 @@ mod tests {
         .unwrap();
         assert_eq!(request["targetVersion"], "0.1.19-1");
         assert_eq!(request["channel"], "stable");
+        assert_eq!(request["packageSha256"], "a".repeat(64));
         assert!(request.get("url").is_none());
         assert!(request.get("artifact").is_none());
     }

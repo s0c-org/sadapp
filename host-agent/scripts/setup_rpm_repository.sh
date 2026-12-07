@@ -21,6 +21,9 @@ trap 'rm -f "${key_file}"' EXIT
 curl -fsSL "${BASE_URL%/}/sadapp-archive-keyring.asc" -o "${key_file}"
 actual_fingerprint="$(gpg --show-keys --with-colons "${key_file}" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
 [[ "${actual_fingerprint}" == "${EXPECTED_SIGNING_KEY_FINGERPRINT}" ]] || { echo "Repository signing key fingerprint mismatch" >&2; exit 1; }
+install -d -m 0755 /etc/pki/rpm-gpg
+install -m 0644 "${key_file}" /etc/pki/rpm-gpg/sadapp-archive-keyring.asc
+rpm --import /etc/pki/rpm-gpg/sadapp-archive-keyring.asc
 
 credentials=""
 if [[ -n "${REPOSITORY_USERNAME:-}" && -n "${REPOSITORY_PASSWORD:-}" ]]; then
@@ -35,7 +38,7 @@ baseurl=${BASE_URL%/}/${CHANNEL}
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=${BASE_URL%/}/sadapp-archive-keyring.asc
+gpgkey=file:///etc/pki/rpm-gpg/sadapp-archive-keyring.asc
 ${credentials}
 EOF
 

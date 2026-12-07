@@ -23,6 +23,7 @@ pub struct Config {
     pub spool_max_items: usize,
     pub spool_max_bytes: u64,
     pub package_channel: String,
+    pub remote_updates_enabled: bool,
 }
 
 impl Config {
@@ -86,6 +87,14 @@ impl Config {
             spool_max_items: parse(&mut lookup, "SPOOL_MAX_ITEMS", 10_000_usize)?,
             spool_max_bytes: parse(&mut lookup, "SPOOL_MAX_BYTES", 64 * 1024 * 1024_u64)?,
             package_channel,
+            remote_updates_enabled: lookup("REMOTE_UPDATES_ENABLED")
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false),
         })
     }
 }
@@ -151,6 +160,14 @@ mod tests {
         assert_eq!(value.max_concurrent_tasks, 8);
         assert_eq!(value.discovery_probe_limit, 4);
         assert_eq!(value.heartbeat_interval, Duration::from_secs(30));
+        assert!(!value.remote_updates_enabled);
+
+        let opted_in = config(&[
+            ("CONTROL_PLANE_URL", "https://control.example"),
+            ("REMOTE_UPDATES_ENABLED", "true"),
+        ])
+        .unwrap();
+        assert!(opted_in.remote_updates_enabled);
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub struct HeartbeatLifecycle {
     pub upload_backpressure: bool,
     pub consecutive_heartbeat_failures: u64,
     pub package_channel: String,
+    pub package_manager: String,
+    pub remote_updates_enabled: bool,
     pub upgrade_supported: bool,
     pub pending_credential_rotation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

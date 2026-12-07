@@ -123,6 +123,19 @@ fn collect_resource_usage(
     }
 }
 
+fn package_manager() -> &'static str {
+    for (program, name) in [("apt-get", "apt"), ("dnf", "rpm"), ("yum", "rpm")] {
+        if std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {program} >/dev/null 2>&1")])
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return name;
+        }
+    }
+    "unsupported"
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if std::env::args().skip(1).eq(["--version"]) {
@@ -206,10 +219,10 @@ async fn main() -> Result<()> {
         command_executor: Arc::new(TokioCommandExecutor),
         discovery_probe_limit: config.discovery_probe_limit,
         package_channel: config.package_channel.clone(),
-        upgrade_supported: std::path::Path::new(
-            "/usr/libexec/sadapp-local-network-collector-updater",
-        )
-        .is_file(),
+        remote_updates_enabled: config.remote_updates_enabled,
+        upgrade_supported: config.remote_updates_enabled
+            && std::path::Path::new("/usr/libexec/sadapp-local-network-collector-updater")
+                .is_file(),
     };
     const SATURATED_RECLAIM_DELAY: Duration = Duration::from_millis(500);
     let mut tasks = JoinSet::new();
@@ -266,10 +279,13 @@ async fn main() -> Result<()> {
                     consecutive_heartbeat_failures: current_diagnostics
                         .consecutive_heartbeat_failures,
                     package_channel: config.package_channel.clone(),
-                    upgrade_supported: std::path::Path::new(
-                        "/usr/libexec/sadapp-local-network-collector-updater",
-                    )
-                    .is_file(),
+                    package_manager: package_manager().to_string(),
+                    remote_updates_enabled: config.remote_updates_enabled,
+                    upgrade_supported: config.remote_updates_enabled
+                        && std::path::Path::new(
+                            "/usr/libexec/sadapp-local-network-collector-updater",
+                        )
+                        .is_file(),
                     pending_credential_rotation: credentials::load_pending(&config.state_dir)?
                         .is_some(),
                     upgrade: read_upgrade_status(&config.state_dir),
@@ -286,6 +302,7 @@ async fn main() -> Result<()> {
                         response.protocol_version
                     );
                 }
+
                 backoff = Duration::from_secs(1);
                 let interval = Duration::from_secs(
                     response

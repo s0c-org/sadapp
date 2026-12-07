@@ -7,6 +7,7 @@ EXPECTED_SIGNING_KEY_FINGERPRINT="D1B7FC190D023F05C27C8AF3267463E5D478CA78"
 CHANNEL="stable"
 INVITE_TOKEN=""
 ACTION="install"
+REMOTE_UPDATES="prompt"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   ESC="$(printf '\033')"
@@ -61,6 +62,26 @@ confirm_changes() {
   esac
 }
 
+choose_remote_updates() {
+  case "${REMOTE_UPDATES}" in
+    true|false) return ;;
+    prompt) ;;
+    *) fail "Invalid remote update selection." ;;
+  esac
+  if ! exec 3<> /dev/tty; then
+    REMOTE_UPDATES="false"
+    printf '\n%sRemote package updates remain disabled (no terminal for opt-in).%s\n' "${YELLOW}" "${RESET}"
+    return
+  fi
+  printf '\n%sAllow the locally verified signed package updater to accept SadApp-requested Agent updates? [y/N] %s' "${BOLD}" "${RESET}" >&3
+  IFS= read -r consent <&3 || consent=""
+  exec 3>&-
+  case "${consent}" in
+    y|Y|yes|YES|Yes) REMOTE_UPDATES="true" ;;
+    *) REMOTE_UPDATES="false" ;;
+  esac
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --token)
@@ -75,6 +96,14 @@ while [ "$#" -gt 0 ]; do
       ;;
     --uninstall)
       ACTION="uninstall"
+      shift
+      ;;
+    --enable-remote-updates)
+      REMOTE_UPDATES="true"
+      shift
+      ;;
+    --disable-remote-updates)
+      REMOTE_UPDATES="false"
       shift
       ;;
     *)
@@ -96,6 +125,9 @@ if [ "${ACTION}" = "install" ]; then
   case "${INVITE_TOKEN}" in
     ""|*[!A-Za-z0-9._~-]*) fail "Invalid invitation token." ;;
   esac
+fi
+if [ "${ACTION}" = "install" ]; then
+  choose_remote_updates
 fi
 
 MISSING_PACKAGES=""
@@ -204,7 +236,7 @@ else
 fi
 printf '  3. Trust the SadApp signing key and configure the repository.\n'
 printf '  4. Install or update sadapp-host-agent to the latest %s release.\n' "${CHANNEL}"
-printf '  5. Store the invitation token in /etc/default/sadapp-host-agent.\n'
+printf '  5. Store the invitation token and set signed remote package updates to %s.\n' "${REMOTE_UPDATES}"
 printf '  6. Enable and restart sadapp-host-agent.service to load the saved credentials.\n'
 printf '\n%sNo system changes have been made yet.%s\n' "${YELLOW}" "${RESET}"
 confirm_changes "Proceed with these changes?"
@@ -274,11 +306,13 @@ EOF
   "${PACKAGE_MANAGER}" -y install sadapp-host-agent
 fi
 
-show_step 5 6 "Configure invitation credentials"
+show_step 5 6 "Configure credentials and remote update opt-in"
 CONFIG_FILE="/etc/default/sadapp-host-agent"
 touch "${CONFIG_FILE}"
 sed -i '/^API_INVITE_TOKEN=/d' "${CONFIG_FILE}"
 printf 'API_INVITE_TOKEN=%s\n' "${INVITE_TOKEN}" >> "${CONFIG_FILE}"
+sed -i '/^API_REMOTE_UPDATES_ENABLED=/d' "${CONFIG_FILE}"
+printf 'API_REMOTE_UPDATES_ENABLED=%s\n' "${REMOTE_UPDATES}" >> "${CONFIG_FILE}"
 chmod 0600 "${CONFIG_FILE}"
 success "Invitation token stored with root-only permissions."
 
@@ -296,6 +330,7 @@ printf '\n%s+----------------------------------------------------------+%s\n' "$
 printf '%s|%s  %sInstallation complete%s                               %s|%s\n' "${GREEN}" "${RESET}" "${BOLD}" "${RESET}" "${GREEN}" "${RESET}"
 printf '%s+----------------------------------------------------------+%s\n' "${GREEN}" "${RESET}"
 printf '  Channel: %s\n' "${CHANNEL}"
+printf '  Signed remote package updates: %s\n' "${REMOTE_UPDATES}"
 printf '  Service: sadapp-host-agent.service (enabled and running)\n'
 printf '  Uninstall: sudo sh install-agent.sh --uninstall\n'
 printf '  Logs:      journalctl -u sadapp-host-agent -f\n\n'
