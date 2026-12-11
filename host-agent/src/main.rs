@@ -29,6 +29,8 @@ use sysinfo::{
 
 #[cfg(not(windows))]
 mod custom_checks;
+#[cfg(target_os = "linux")]
+mod linux_config;
 #[cfg(any(windows, test))]
 mod tray_status;
 #[cfg(windows)]
@@ -1422,6 +1424,22 @@ fn log_status_snapshot(configured_level: LogLevel, status: &ServerStatus) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
+    if linux_config::run(&env::args().skip(1).collect::<Vec<_>>())? {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if env::args().len() == 2
+        && matches!(
+            env::args().nth(1).as_deref(),
+            Some("help" | "--help" | "-h")
+        )
+    {
+        println!(
+            "Sadapp Host Agent\\n\\nUSAGE\\n  sadapp-host-agent --version\\n  sadapp-host-agent --setup\\n  sadapp-host-agent --configure\\n  sadapp-host-agent --validate-config\\n  sadapp-host-agent --validate-service\\n  sadapp-host-agent --diagnose\\n\\nManagement commands require an elevated Administrator console."
+        );
+        return Ok(());
+    }
     #[cfg(windows)]
     if env::args().len() == 2 && env::args().nth(1).as_deref() == Some("--gpu-probe-amd") {
         println!("{}", serde_json::to_string(&windows_gpu::collect_amd()?)?);

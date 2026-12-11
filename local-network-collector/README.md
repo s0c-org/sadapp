@@ -88,6 +88,22 @@ name, device type and bounded service types are retained; credentials and contro
 URLs are not fetched from the description. IPv6 SSDP metadata enrichment and
 Wi-Fi client inventory through AP/controller APIs are not implemented yet.
 
+## Local configuration CLI
+
+The installed Linux binary provides a bounded configuration interface:
+
+```sh
+sudo sadapp-local-network-collector help
+sudo sadapp-local-network-collector config get
+sudo sadapp-local-network-collector config validate
+sudo sadapp-local-network-collector config enable remote-updates --restart
+sudo sadapp-local-network-collector config set heartbeat-interval 30 --dry-run
+```
+
+Only documented runtime keys are accepted. Credentials and arbitrary filesystem
+paths are excluded, writes are atomic and mode 0600, output masks secrets, and
+service restart requires an explicit `--restart`.
+
 Collectors advertising the `tr064` capability can execute explicitly leased,
 read-only FRITZ!Box TR-064 actions. Supported actions are limited to:
 `DeviceInfo:GetInfo`, `WANCommonInterfaceConfig:GetCommonLinkProperties`,

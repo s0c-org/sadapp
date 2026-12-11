@@ -100,6 +100,11 @@ class HostAgentPackageUpdateTests(unittest.TestCase):
         self.assertIn("sadapp-host-agent-updater.timer", nfpm)
         self.assertIn("/usr/libexec/sadapp-host-agent-updater", nfpm)
         self.assertIn("API_REMOTE_UPDATES_ENABLED=false", environment)
+        source = (ROOT / "src/main.rs").read_text()
+        cli = (ROOT / "src/linux_config.rs").read_text()
+        self.assertIn("linux_config::run", source)
+        self.assertIn("sadapp-host-agent help", cli)
+        self.assertIn("config validate", cli)
         self.assertIn("enable --now sadapp-host-agent-updater.timer", postinstall)
 
     def test_updater_has_fixed_package_trust_and_no_shell_execution(self):

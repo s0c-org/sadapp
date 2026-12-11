@@ -29,6 +29,7 @@ use tokio::{
     time::sleep,
 };
 use tracing::{debug, info, warn};
+mod config_cli;
 
 const CAPABILITIES: &[&str] = &[
     "discovery",
@@ -138,6 +139,10 @@ fn package_manager() -> &'static str {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli_args = std::env::args().skip(1).collect::<Vec<_>>();
+    if config_cli::run(&cli_args)? {
+        return Ok(());
+    }
     if std::env::args().skip(1).eq(["--version"]) {
         println!(
             "Sadapp Local Network Collector {}",
