@@ -33,6 +33,20 @@ fn fail(message: impl Into<String>) -> Box<dyn Error> {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into()).into()
 }
 
+fn environment_value(value: &str) -> Result<String, Box<dyn Error>> {
+    let value = value.trim();
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        return Ok(value[1..value.len() - 1].into());
+    }
+    if value.starts_with(['"', '\'']) || value.ends_with(['"', '\'']) {
+        return Err(fail("Unmatched quote in configuration value"));
+    }
+    Ok(value.into())
+}
+
 fn parse(path: &Path) -> Result<(String, HashMap<String, String>), Box<dyn Error>> {
     let source = fs::read_to_string(path)?;
     let mut values = HashMap::new();
@@ -47,7 +61,9 @@ fn parse(path: &Path) -> Result<(String, HashMap<String, String>), Box<dyn Error
         let key = key.trim();
         if key.is_empty()
             || key.contains(char::is_whitespace)
-            || values.insert(key.into(), value.trim().into()).is_some()
+            || values
+                .insert(key.into(), environment_value(value)?)
+                .is_some()
         {
             return Err(fail(format!(
                 "Duplicate or invalid configuration key: {key}"
@@ -58,7 +74,9 @@ fn parse(path: &Path) -> Result<(String, HashMap<String, String>), Box<dyn Error
 }
 
 fn bounded_integer(value: &str, minimum: u64, maximum: u64) -> Result<(), Box<dyn Error>> {
-    let parsed = value.parse::<u64>()?;
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| fail(format!("Invalid integer value: {value}")))?;
     if !(minimum..=maximum).contains(&parsed) {
         return Err(fail(format!(
             "Value must be between {minimum} and {maximum}"
@@ -108,7 +126,7 @@ fn validate_value(key: &str, value: &str) -> Result<String, Box<dyn Error>> {
 
 fn validate_map(values: &HashMap<String, String>) -> Result<(), Box<dyn Error>> {
     for (key, value) in values {
-        if alias_name_for_env(key).is_some() {
+        if !value.is_empty() && alias_name_for_env(key).is_some() {
             validate_value(key, value)?;
         }
     }
@@ -150,6 +168,7 @@ fn display_value(key: &str, value: Option<&String>) -> String {
     match value {
         None => "(unset)".into(),
         Some(_) if SECRET_KEYS.contains(&key) => "<set>".into(),
+        Some(value) if value.is_empty() => "(unset)".into(),
         Some(value) => value.clone(),
     }
 }
@@ -345,6 +364,20 @@ mod tests {
             ("API_MEDIUM_COLLECTOR_INTERVAL_SECONDS".into(), "30".into()),
         ]);
         assert!(validate_map(&values).is_err());
+        let defaults = HashMap::from([
+            ("API_INTERVAL_SECONDS".into(), String::new()),
+            (
+                "API_MEDIUM_COLLECTOR_INTERVAL_SECONDS".into(),
+                String::new(),
+            ),
+        ]);
+        assert!(validate_map(&defaults).is_ok());
+    }
+    #[test]
+    fn accepts_systemd_quoted_environment_values() {
+        assert_eq!(environment_value("\"30\"").unwrap(), "30");
+        assert_eq!(environment_value("'stable'").unwrap(), "stable");
+        assert!(environment_value("\"30").is_err());
     }
     #[test]
     fn secrets_are_always_masked() {
