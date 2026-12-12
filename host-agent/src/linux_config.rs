@@ -9,6 +9,23 @@ use std::path::{Path, PathBuf};
 const CONFIG_PATH: &str = "/etc/default/sadapp-host-agent";
 const SERVICE: &str = "sadapp-host-agent.service";
 const SECRET_KEYS: &[&str] = &["API_INVITE_TOKEN", "API_KEY_ID", "API_KEY_SECRET"];
+const ENVIRONMENT_KEYS: &[&str] = &[
+    "API_ENDPOINT",
+    "API_INVITE_TOKEN",
+    "API_KEY_ID",
+    "API_KEY_SECRET",
+    "API_INTERVAL_SECONDS",
+    "API_MEDIUM_COLLECTOR_INTERVAL_SECONDS",
+    "API_SLOW_COLLECTOR_INTERVAL_SECONDS",
+    "API_LOG_LEVEL",
+    "API_UPDATE_CHANNEL",
+    "API_QUEUE_MAX_SAMPLES",
+    "DOCKER_HOST",
+    "API_REMOTE_UPDATES_ENABLED",
+    "API_DESIRED_AGENT_VERSION",
+    "API_UPDATE_STATE_PATH",
+    "API_QUEUE_PATH",
+];
 
 fn alias(key: &str) -> Option<&'static str> {
     Some(match key {
@@ -47,6 +64,33 @@ fn environment_value(value: &str) -> Result<String, Box<dyn Error>> {
     Ok(value.into())
 }
 
+fn legacy_assignments(line: &str) -> Vec<(&str, &str)> {
+    let Some((mut key, mut value)) = line.split_once('=') else {
+        return Vec::new();
+    };
+    let mut assignments = Vec::new();
+    loop {
+        let boundary = ENVIRONMENT_KEYS
+            .iter()
+            .filter_map(|candidate| {
+                value[1.min(value.len())..]
+                    .find(&format!("{candidate}="))
+                    .map(|offset| (1.min(value.len()) + offset, *candidate))
+            })
+            .min_by_key(|(offset, _)| *offset);
+        let Some((offset, _)) = boundary else {
+            assignments.push((key.trim(), value.trim()));
+            break;
+        };
+        assignments.push((key.trim(), value[..offset].trim()));
+        let recovered = &value[offset..];
+        (key, value) = recovered
+            .split_once('=')
+            .expect("known environment assignment marker contains '='");
+    }
+    assignments
+}
+
 fn parse(path: &Path) -> Result<(String, HashMap<String, String>), Box<dyn Error>> {
     let source = fs::read_to_string(path)?;
     let mut values = HashMap::new();
@@ -55,28 +99,39 @@ fn parse(path: &Path) -> Result<(String, HashMap<String, String>), Box<dyn Error
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let (key, value) = trimmed
-            .split_once('=')
-            .ok_or_else(|| fail(format!("Invalid configuration line in {}", path.display())))?;
-        let key = key.trim();
-        if key.is_empty()
-            || key.contains(char::is_whitespace)
-            || values
-                .insert(key.into(), environment_value(value)?)
-                .is_some()
-        {
+        let assignments = legacy_assignments(trimmed);
+        if assignments.is_empty() {
             return Err(fail(format!(
-                "Duplicate or invalid configuration key: {key}"
+                "Invalid configuration line in {}",
+                path.display()
             )));
+        }
+        for (key, value) in assignments {
+            if key.is_empty() || key.contains(char::is_whitespace) {
+                return Err(fail(format!(
+                    "Duplicate or invalid configuration key: {key}"
+                )));
+            }
+            let parsed = environment_value(value)?;
+            if values.insert(key.into(), parsed).is_some() && !SECRET_KEYS.contains(&key) {
+                return Err(fail(format!(
+                    "Duplicate or invalid configuration key: {key}"
+                )));
+            }
         }
     }
     Ok((source, values))
 }
 
-fn bounded_integer(value: &str, minimum: u64, maximum: u64) -> Result<(), Box<dyn Error>> {
+fn bounded_integer(
+    key: &str,
+    value: &str,
+    minimum: u64,
+    maximum: u64,
+) -> Result<(), Box<dyn Error>> {
     let parsed = value
         .parse::<u64>()
-        .map_err(|_| fail(format!("Invalid integer value: {value}")))?;
+        .map_err(|_| fail(format!("Invalid integer value for {key}")))?;
     if !(minimum..=maximum).contains(&parsed) {
         return Err(fail(format!(
             "Value must be between {minimum} and {maximum}"
@@ -98,15 +153,15 @@ fn validate_value(key: &str, value: &str) -> Result<String, Box<dyn Error>> {
             url.to_string()
         }
         "API_INTERVAL_SECONDS" => {
-            bounded_integer(value, 1, 86_400)?;
+            bounded_integer("heartbeat-interval", value, 1, 86_400)?;
             value.into()
         }
         "API_MEDIUM_COLLECTOR_INTERVAL_SECONDS" | "API_SLOW_COLLECTOR_INTERVAL_SECONDS" => {
-            bounded_integer(value, 1, 604_800)?;
+            bounded_integer(alias_name_for_env(key).unwrap_or(key), value, 1, 604_800)?;
             value.into()
         }
         "API_QUEUE_MAX_SAMPLES" => {
-            bounded_integer(value, 1, 1_000_000)?;
+            bounded_integer("queue-max-samples", value, 1, 1_000_000)?;
             value.into()
         }
         "API_UPDATE_CHANNEL" if ["stable", "canary"].contains(&value) => value.into(),
@@ -176,8 +231,53 @@ fn display_value(key: &str, value: Option<&String>) -> String {
 fn atomic_write(path: &Path, source: &str, key: &str, value: &str) -> Result<(), Box<dyn Error>> {
     let mut output = Vec::new();
     let mut replaced = false;
+    let mut assignment_index = 0;
+    let mut last_secret_assignment = HashMap::new();
+    for line in source.lines() {
+        for (candidate, _) in legacy_assignments(line.trim()) {
+            assignment_index += 1;
+            if SECRET_KEYS.contains(&candidate) {
+                last_secret_assignment.insert(candidate.to_string(), assignment_index);
+            }
+        }
+    }
+    assignment_index = 0;
     for line in source.split_inclusive('\n') {
         let text = line.trim_end_matches('\n');
+        let assignments = legacy_assignments(text);
+        if assignments.is_empty() {
+            output.extend_from_slice(line.as_bytes());
+            continue;
+        }
+        let normalized: Vec<_> = assignments
+            .into_iter()
+            .filter_map(|assignment| {
+                assignment_index += 1;
+                if SECRET_KEYS.contains(&assignment.0)
+                    && last_secret_assignment.get(assignment.0) != Some(&assignment_index)
+                {
+                    None
+                } else {
+                    Some(assignment)
+                }
+            })
+            .collect();
+        if normalized.is_empty() {
+            continue;
+        }
+        if normalized.len() > 1 || legacy_assignments(text).len() > 1 {
+            for (candidate, current) in normalized {
+                if candidate == key {
+                    if !replaced {
+                        writeln!(&mut output, "{key}={value}")?;
+                        replaced = true;
+                    }
+                } else {
+                    writeln!(&mut output, "{candidate}={current}")?;
+                }
+            }
+            continue;
+        }
         if text
             .split_once('=')
             .is_some_and(|(candidate, _)| candidate.trim() == key)
@@ -187,7 +287,11 @@ fn atomic_write(path: &Path, source: &str, key: &str, value: &str) -> Result<(),
                 replaced = true;
             }
         } else {
-            output.extend_from_slice(line.as_bytes());
+            if let Some((candidate, current)) = normalized.first() {
+                writeln!(&mut output, "{candidate}={current}")?;
+            } else {
+                output.extend_from_slice(line.as_bytes());
+            }
         }
     }
     if !replaced {
@@ -380,6 +484,21 @@ mod tests {
         assert!(environment_value("\"30").is_err());
     }
     #[test]
+    fn recovers_legacy_concatenated_secret_assignment_without_exposing_it() {
+        let assignments = legacy_assignments(
+            "API_INTERVAL_SECONDS=200API_INVITE_TOKEN=b864e96c-13b0-491e-a768-44c92e53a287",
+        );
+        assert_eq!(assignments.len(), 2);
+        assert_eq!(assignments[0], ("API_INTERVAL_SECONDS", "200"));
+        assert_eq!(assignments[1].0, "API_INVITE_TOKEN");
+        let error = validate_value("API_INTERVAL_SECONDS", "200secret-value").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid integer value for heartbeat-interval"
+        );
+        assert!(!error.to_string().contains("secret-value"));
+    }
+    #[test]
     fn secrets_are_always_masked() {
         assert_eq!(
             display_value("API_KEY_SECRET", Some(&"private".into())),
@@ -408,6 +527,37 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn atomic_update_repairs_concatenated_assignments() {
+        let path =
+            std::env::temp_dir().join(format!("sadapp-agent-config-repair-{}", std::process::id()));
+        let source = "API_INTERVAL_SECONDS=200API_INVITE_TOKEN=secret-value\n";
+        fs::write(&path, source).unwrap();
+        atomic_write(&path, source, "API_REMOTE_UPDATES_ENABLED", "true").unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("API_INTERVAL_SECONDS=200\n"));
+        assert!(updated.contains("API_INVITE_TOKEN=secret-value\n"));
+        assert!(updated.contains("API_REMOTE_UPDATES_ENABLED=true\n"));
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn atomic_update_keeps_only_the_last_duplicate_secret_assignment() {
+        let path = std::env::temp_dir().join(format!(
+            "sadapp-agent-config-duplicate-secret-{}",
+            std::process::id()
+        ));
+        let source = concat!(
+            "API_INTERVAL_SECONDS=200API_INVITE_TOKEN=old-secret\n",
+            "API_INVITE_TOKEN=new-secret\n"
+        );
+        fs::write(&path, source).unwrap();
+        atomic_write(&path, source, "API_REMOTE_UPDATES_ENABLED", "true").unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert_eq!(updated.matches("API_INVITE_TOKEN=").count(), 1);
+        assert!(updated.contains("API_INVITE_TOKEN=new-secret\n"));
+        assert!(!updated.contains("old-secret"));
         fs::remove_file(path).unwrap();
     }
     #[test]

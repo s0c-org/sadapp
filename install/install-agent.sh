@@ -309,7 +309,11 @@ fi
 show_step 5 6 "Configure credentials and remote update opt-in"
 CONFIG_FILE="/etc/default/sadapp-host-agent"
 touch "${CONFIG_FILE}"
+sed -i -E 's/^(.*[^[:space:]])(API_INVITE_TOKEN=)/\1\n\2/' "${CONFIG_FILE}"
 sed -i '/^API_INVITE_TOKEN=/d' "${CONFIG_FILE}"
+if [ -s "${CONFIG_FILE}" ] && [ "$(tail -c 1 "${CONFIG_FILE}" | wc -l)" -eq 0 ]; then
+  printf '\n' >> "${CONFIG_FILE}"
+fi
 printf 'API_INVITE_TOKEN=%s\n' "${INVITE_TOKEN}" >> "${CONFIG_FILE}"
 sed -i '/^API_REMOTE_UPDATES_ENABLED=/d' "${CONFIG_FILE}"
 printf 'API_REMOTE_UPDATES_ENABLED=%s\n' "${REMOTE_UPDATES}" >> "${CONFIG_FILE}"

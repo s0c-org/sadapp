@@ -131,22 +131,33 @@ totals are not used as pending-review counts. Running work and buffered uploads
 appear when nonzero; pending/leased counts and capacity remain in **Queue details**.
 Lifecycle explanations are available beside the actions under **Lifecycle help**.
 Multiple collectors can share a site; shared pending counts are not additive.
-Use **Manage** to open that collector's focused activity view, then expand
-**Configuration** to edit policy. The collector switcher moves between fleet
+Use **Manage** to open that collector's focused workspace, then select
+**Overview**, **Tasks**, **Telemetry**, **Discovery** or **Configuration**.
+The collector switcher moves between fleet
 members; **All collectors** returns to the overview. Unsaved policy changes
 require confirmation before switching or closing. Selected views have shareable
 `/collectors?collector=ID` URLs and reopen after reload. Old
 `/settings/local-network-collectors` links redirect to the workspace.
 
-The selected view includes detailed activity and **Review in Discovery** for
-findings scoped to that collector.
+The selected workspace includes focused actions and **Review in Discovery** for
+findings scoped to that collector. The task tab opens on failed executions when
+the collector has recent failures, using a separately bounded 24-hour failure
+list so failures remain investigateable even when newer pending or leased work
+dominates the general activity list.
 Registration is a separate disclosure with a one-time, 15-minute enrollment token.
 
-Section links jump to health, tasks, discovery, configuration and lifecycle
-controls. Recent tasks initially show five rows; filter by status or expand the
-loaded history. Verbose SNMP coverage is under **Result details**. Failed-task
-counts cover the preceding 24 hours and do not alone indicate a disconnected
-collector. Shared site tasks can include work performed by other pool members.
+Recent operational tasks initially show five rows; filter by status or expand
+the loaded history. Failed execution details stay available in the task tab for
+the retained 24-hour failure window. Verbose SNMP coverage is under **Result
+details**. Failed-task counts cover the preceding 24 hours and do not alone
+indicate a disconnected collector. Shared site tasks can include work
+performed by other pool members.
+
+Telemetry explains its retention explicitly: raw collector metric samples are
+retained for seven days, metric rollups for 90 days, and task/telemetry receipt
+records for 30 days. CPU, memory and disk on the collector workspace are the
+latest heartbeat snapshot; unlike Host Agent metrics, collector self-health is
+not stored as its own historical time series.
 
 ### Package updates
 
